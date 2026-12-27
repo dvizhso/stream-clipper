@@ -1,0 +1,5 @@
+aiogram>=3.34,<4
+SQLAlchemy>=2.0,<3
+alembic>=1.14,<2
+pydantic-settings>=2.6,<3
+python-dotenv>=1.0,<2

@@ -1,0 +1,97 @@
+"""Точка входа Telegram-бота Stream Clipper.
+
+Запуск:
+    python -m app.bot.main            — запустить бота (long polling)
+    python -m app.bot.main --check    — проверить конфигурацию и базу данных без запуска
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+
+from pydantic import ValidationError
+
+from app.bot.builder import build_dispatcher, create_bot
+from app.context import AppContext
+from app.services.migrations import run_migrations
+from app.services.system_service import get_state
+from app.services.user_service import ensure_owner
+from app.utils.config import Settings, describe_config_error, load_settings
+from app.utils.logging import configure_logging, ensure_storage_dirs
+
+logger = logging.getLogger(__name__)
+
+
+def bootstrap(settings: Settings) -> AppContext:
+    """Готовит папки, логи, базу данных и владельца. Не обращается к Telegram."""
+    ensure_storage_dirs(settings.storage_dir)
+    configure_logging(
+        storage_dir=settings.storage_dir,
+        level=settings.log_level,
+        max_bytes=settings.log_max_bytes,
+        backup_count=settings.log_backup_count,
+    )
+    run_migrations(settings.database_url)
+
+    ctx = AppContext.create(settings)
+    with ctx.session() as session:
+        state = get_state(session)
+        ensure_owner(session, settings.owner_telegram_id)
+        is_running = bool(state.is_running)
+
+    logger.info(
+        "Bootstrap complete: database=%s, system=%s",
+        settings.database_url,
+        "running" if is_running else "paused",
+    )
+    return ctx
+
+
+async def run(settings: Settings) -> None:
+    """Запускает бота и long polling до остановки процесса."""
+    ctx = bootstrap(settings)
+    bot = create_bot(settings)
+    dp = build_dispatcher(ctx)
+    try:
+        me = await bot.get_me()
+        logger.info("Telegram bot @%s (id=%s) is starting polling", me.username, me.id)
+        await dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types(),
+            handle_signals=True,
+        )
+    finally:
+        await bot.session.close()
+        ctx.dispose()
+        logger.info("Bot stopped")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    try:
+        settings = load_settings()
+    except ValidationError as exc:
+        # Сообщение об ошибке конфигурации не содержит значений секретов
+        print(describe_config_error(exc), file=sys.stderr)
+        return 2
+
+    if "--check" in args:
+        ctx = bootstrap(settings)
+        with ctx.session() as session:
+            get_state(session)
+        ctx.dispose()
+        print("✅ Проверка конфигурации и базы данных прошла успешно. Бот готов к запуску.")
+        return 0
+
+    try:
+        asyncio.run(run(settings))
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
