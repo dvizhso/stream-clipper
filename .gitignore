@@ -1,0 +1,32 @@
+# Секреты и локальная конфигурация
+.env
+.env.*
+!.env.example
+
+# Виртуальные окружения
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Рабочие данные приложения (видео, логи, локальная БД, токены)
+storage/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+
+# Среда разработки
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
