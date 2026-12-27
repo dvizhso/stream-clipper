@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from html import escape
 from typing import Any, Mapping
@@ -56,6 +57,7 @@ PERMISSION_STATUS_LABELS: dict[str, str] = {
 PLATFORM_LABELS: dict[str, str] = {
     "tiktok": "TikTok",
     "instagram": "Instagram",
+    "youtube": "YouTube Shorts",
 }
 
 PUBLICATION_STATUS_LABELS: dict[str, str] = {
@@ -240,13 +242,17 @@ def help_text() -> str:
         "кадрирование, субтитры, баннер, описание и хэштеги и одобрите его.\n"
         "5. Публикация выполняется только после отдельного подтверждения кнопкой "
         "«✅ Подтвердить публикацию» в разделе «📤 Публикации». Отчёт появится только после "
-        "подтверждения от API TikTok или Instagram.\n\n"
+        "подтверждения от API TikTok, Instagram или YouTube.\n"
+        "6. На одну платформу можно подключить несколько аккаунтов: в «📤 Публикации» "
+        "звёздочкой отмечен активный аккаунт, его можно переключить кнопкой «🔄 Сделать "
+        "активным», а при публикации — выбрать любой подключённый аккаунт.\n\n"
         "<b>Ограничения платформ</b>\n"
         "• Официальный Twitch API не выдаёт файлы видео — он используется для мониторинга "
         "новых клипов и записей, а файл вы загружаете сами как владелец прав.\n"
-        "• TikTok и Instagram публикуют только через официальные API после подключения "
-        "аккаунтов и одобрения приложения платформой. Для Instagram нужен публичный "
-        "HTTPS-адрес сервера (INSTAGRAM_PUBLIC_MEDIA_BASE_URL).\n"
+        "• TikTok, Instagram и YouTube Shorts публикуют только через официальные API после "
+        "подключения аккаунтов и одобрения приложения платформой. Для Instagram нужен "
+        "публичный HTTPS-адрес сервера (INSTAGRAM_PUBLIC_MEDIA_BASE_URL). Для YouTube нужно "
+        "включить YouTube Data API v3 в Google Cloud и настроить OAuth-согласие.\n"
         "• Субтитры создаются локально, если установлен необязательный faster-whisper; "
         "без него анализ работает по звуку, а ролики собираются без субтитров."
     )
@@ -370,7 +376,8 @@ def settings_text(values: Mapping[str, Any], default_banner_name: str | None) ->
         f"📝 Автоматические описания: {_on_off(values['auto_description'])}\n"
         f"#️⃣ Автоматические хэштеги: {_on_off(values['auto_hashtags'])}\n"
         f"📤 Публикация в TikTok: {_on_off(values['tiktok_publishing_enabled'])}\n"
-        f"📤 Публикация в Instagram: {_on_off(values['instagram_publishing_enabled'])}\n\n"
+        f"📤 Публикация в Instagram: {_on_off(values['instagram_publishing_enabled'])}\n"
+        f"📤 Публикация в YouTube Shorts: {_on_off(values.get('youtube_publishing_enabled', False))}\n\n"
         "<i>Нажмите на кнопку ниже, чтобы изменить значение. Публикация станет "
         "доступна после подключения аккаунтов в разделе «📤 Публикации» и явного "
         "подтверждения по каждой нарезке.</i>"
@@ -401,6 +408,8 @@ def settings_button_label(key: str, value: Any) -> str:
         return f"📤 TikTok: {_on_off(value)}"
     if key == "instagram_publishing_enabled":
         return f"📤 Instagram: {_on_off(value)}"
+    if key == "youtube_publishing_enabled":
+        return f"📤 YouTube: {_on_off(value)}"
     return f"{key}: {value}"
 
 
@@ -520,28 +529,33 @@ def metadata_text(items: list[MetadataView]) -> str:
 
 
 def publications_text(
-    accounts: Mapping[str, SocialAccountView],
+    accounts: Mapping[str, Sequence[SocialAccountView]],
     publications: list[PublicationView],
 ) -> str:
     lines = ["📤 <b>Публикации</b>", ""]
-    for platform in ("tiktok", "instagram"):
+    for platform in ("tiktok", "instagram", "youtube"):
         label = PLATFORM_LABELS[platform]
-        account = accounts.get(platform)
-        if account is None:
-            status = ACCOUNT_STATUS_LABELS["disconnected"]
-        else:
+        platform_accounts = [
+            account
+            for account in (accounts.get(platform) or [])
+            if account.connection_status != "disconnected"
+        ]
+        if not platform_accounts:
+            lines.append(f"{label}: {ACCOUNT_STATUS_LABELS['disconnected']}")
+            continue
+        lines.append(f"<b>{label}</b> — аккаунтов: {len(platform_accounts)}")
+        for account in platform_accounts:
             status = ACCOUNT_STATUS_LABELS.get(account.connection_status, account.connection_status)
-            if account.connection_status == "connected" and account.account_name:
-                status += f" ({escape(account.account_name)})"
-            else:
-                status = escape(status)
-        lines.append(f"{label}: {status}")
+            name = escape(account.account_name) if account.account_name else "без имени"
+            marker = " ⭐ активный" if account.is_active and account.connection_status == "connected" else ""
+            lines.append(f"  • {name} — {escape(status)}{marker}")
 
     lines.append("")
     lines.append(
         "<i>Подключение аккаунтов — кнопками ниже (официальная авторизация платформы). "
-        "Нарезка публикуется только после отдельного подтверждения кнопкой "
-        "«✅ Подтвердить публикацию».</i>"
+        "На одну платформу можно добавить несколько аккаунтов и переключать активный "
+        "кнопкой «🔄 Сделать активным». Нарезка публикуется только после отдельного "
+        "подтверждения кнопкой «✅ Подтвердить публикацию».</i>"
     )
 
     if publications:
@@ -550,9 +564,12 @@ def publications_text(
         for item in publications:
             platform = PLATFORM_LABELS.get(item.platform, item.platform)
             status = PUBLICATION_STATUS_LABELS.get(item.status, item.status)
-            line = f"• Нарезка #{item.clip_id} · {platform} · {status}"
+            account = f" ({escape(item.account_name)})" if item.account_name else ""
+            line = f"• Нарезка #{item.clip_id} · {platform}{account} · {status}"
             if item.status == "failed" and item.error_message:
                 line += f": {escape(_shorten(item.error_message, 80))}"
+            elif item.status == "published" and item.external_url:
+                line += f" — {escape(item.external_url)}"
             lines.append(line)
     return "\n".join(lines)
 
@@ -927,7 +944,9 @@ def clip_metadata_text(detail: ClipDetail) -> str:
         "",
         "<i>Описание и хэштеги попадут в подпись при публикации. Для TikTok подпись "
         "ограничивается 150 символами (описание сокращается, хэштеги сохраняются по "
-        "возможности), для Instagram — 2200 символами.</i>",
+        "возможности), для Instagram — 2200 символами, для YouTube Shorts описание — "
+        "5000 символами (название ролика до 100 символов и метка #Shorts формируются "
+        "автоматически).</i>",
     ]
     return "\n".join(lines)
 
@@ -960,13 +979,21 @@ def publication_status_line(
     *,
     enabled: bool,
     connected: bool,
+    account_name: str | None = None,
+    accounts_count: int = 0,
 ) -> str:
     label = PLATFORM_LABELS.get(platform, platform)
     if status is None:
         state = "ещё не публиковалась"
     else:
         state = PUBLICATION_STATUS_LABELS.get(status, status)
-    line = f"• {label}: <b>{escape(state)}</b>"
+    account_part = ""
+    if account_name:
+        account_part = f" (аккаунт: {escape(account_name)}"
+        if accounts_count > 1:
+            account_part += f", всего аккаунтов: {accounts_count}"
+        account_part += ")"
+    line = f"• {label}{account_part}: <b>{escape(state)}</b>"
     if status not in ("published",):
         reasons = []
         if not enabled:
@@ -991,26 +1018,38 @@ def publication_clip_text(view: ApprovedClipPublicationView) -> str:
     ]
     if view.duration:
         lines.append(f"Длительность: {format_duration(view.duration)}")
+    lines.append("")
+    for platform in ("tiktok", "instagram", "youtube"):
+        options = view.accounts_for(platform)
+        active = next((item for item in options if item.is_active), None) or (
+            options[0] if options else None
+        )
+        lines.append(
+            publication_status_line(
+                platform,
+                view.status_for(platform),
+                view.error_for(platform),
+                enabled=view.enabled_for(platform),
+                connected=view.connected_for(platform),
+                account_name=active.account_name if active is not None else None,
+                accounts_count=len(options),
+            )
+        )
+        if len(options) > 1:
+            for option in options:
+                marker = " ⭐" if option.is_active else ""
+                if option.publication_status is None:
+                    state = "ещё не публиковалась"
+                else:
+                    state = PUBLICATION_STATUS_LABELS.get(
+                        option.publication_status, option.publication_status
+                    )
+                lines.append(f"  – {escape(option.account_name)}{marker}: {escape(state)}")
     lines.extend(
         [
             "",
-            publication_status_line(
-                "tiktok",
-                view.tiktok_status,
-                view.tiktok_error,
-                enabled=view.tiktok_enabled,
-                connected=view.tiktok_connected,
-            ),
-            publication_status_line(
-                "instagram",
-                view.instagram_status,
-                view.instagram_error,
-                enabled=view.instagram_enabled,
-                connected=view.instagram_connected,
-            ),
-            "",
-            "<i>Нажмите на платформу, чтобы перейти к экрану подтверждения. Публикация "
-            "начнётся только после нажатия «✅ Подтвердить публикацию».</i>",
+            "<i>Нажмите на кнопку платформы (или конкретного аккаунта), чтобы перейти к экрану "
+            "подтверждения. Публикация начнётся только после нажатия «✅ Подтвердить публикацию».</i>",
         ]
     )
     return "\n".join(lines)
@@ -1022,37 +1061,48 @@ def publication_confirm_text(
     caption: str,
     *,
     paused: bool,
+    account_name: str | None = None,
+    status: str | None = None,
 ) -> str:
     label = PLATFORM_LABELS.get(platform, platform)
+    current_status = status if status is not None else view.status_for(platform)
     retry = ""
-    if platform == "tiktok" and view.tiktok_status == "failed":
+    if current_status == "failed":
         retry = (
-            "\n⚠️ Предыдущая попытка не удалась. Прежде чем повторять, проверьте аккаунт "
-            "TikTok вручную: возможно, видео уже там.\n"
-        )
-    if platform == "instagram" and view.instagram_status == "failed":
-        retry = (
-            "\n⚠️ Предыдущая попытка не удалась. Прежде чем повторять, проверьте аккаунт "
-            "Instagram вручную: возможно, Reels уже опубликован.\n"
+            f"\n⚠️ Предыдущая попытка публикации в {label} не удалась. Прежде чем повторять, "
+            "проверьте аккаунт платформы вручную: возможно, видео уже там.\n"
         )
     pause_note = (
         "\n⏸ Система сейчас на паузе. Публикация начнётся после возобновления (/start).\n"
         if paused
         else ""
     )
-    detail = (
-        "Ролик будет отправлен напрямую через официальный Content Posting API. "
-        "Публикация считается успешной только после статуса PUBLISH_COMPLETE от TikTok; "
-        "уровень приватности зависит от настроек приложения и аккаунта (по умолчанию "
-        "SELF_ONLY)."
-        if platform == "tiktok"
-        else "Ролик будет опубликован как Reels через официальный Instagram Graph API. "
-        "Instagram должен иметь возможность скачать видео по публичной HTTPS-ссылке "
-        "(INSTAGRAM_PUBLIC_MEDIA_BASE_URL)."
-    )
+    if platform == "tiktok":
+        detail = (
+            "Ролик будет отправлен напрямую через официальный Content Posting API. "
+            "Публикация считается успешной только после статуса PUBLISH_COMPLETE от TikTok; "
+            "уровень приватности зависит от настроек приложения и аккаунта (по умолчанию "
+            "SELF_ONLY)."
+        )
+    elif platform == "instagram":
+        detail = (
+            "Ролик будет опубликован как Reels через официальный Instagram Graph API. "
+            "Instagram должен иметь возможность скачать видео по публичной HTTPS-ссылке "
+            "(INSTAGRAM_PUBLIC_MEDIA_BASE_URL)."
+        )
+    else:
+        detail = (
+            "Ролик будет загружен как YouTube Shorts через официальный YouTube Data API v3. "
+            "Название и описание с меткой #Shorts формируются автоматически; приватность "
+            "задаётся параметром YOUTUBE_PRIVACY_STATUS (по умолчанию private). Публикация "
+            "считается успешной только после того, как YouTube вернёт ID видео."
+        )
+    target = f"Нарезка #{view.clip_id} → <b>{escape(label)}</b>"
+    if account_name:
+        target += f"\nАккаунт: <b>{escape(account_name)}</b>"
     return (
         f"⚠️ <b>Подтверждение публикации</b>\n\n"
-        f"Нарезка #{view.clip_id} → <b>{escape(label)}</b>\n"
+        f"{target}\n"
         f"{retry}{pause_note}\n"
         f"<b>Подпись к публикации</b>\n{escape(caption or '(пустая подпись)')}\n\n"
         f"<i>{escape(detail)}</i>\n\n"
@@ -1075,13 +1125,23 @@ def platform_not_configured_text(platform: str, missing: str) -> str:
 
 def oauth_connect_text(platform: str, url: str) -> str:
     label = PLATFORM_LABELS.get(platform, platform)
+    hint = ""
+    if platform == "youtube":
+        hint = (
+            "\n<b>Для YouTube</b>: в Google Cloud включите YouTube Data API v3, настройте "
+            "OAuth consent screen (тип External; пока приложение в режиме тестирования, "
+            "добавьте свой Google-аккаунт в Test users) и добавьте redirect URI "
+            "YOUTUBE_REDIRECT_URI в Authorized redirect URIs OAuth-клиента.\n"
+        )
     return (
         f"🔗 <b>Подключение {label}</b>\n\n"
         "1. Нажмите кнопку «Открыть страницу авторизации» ниже.\n"
         "2. Войдите в аккаунт и разрешите доступ.\n"
         "3. После подтверждения платформа вернёт вас на локальный адрес сервера — "
         "увидите страницу «Аккаунт подключён».\n"
-        "4. Вернитесь в Telegram и нажмите «🔄 Обновить» в разделе «📤 Публикации».\n\n"
+        "4. Вернитесь в Telegram и нажмите «🔄 Обновить» в разделе «📤 Публикации».\n"
+        f"{hint}\n"
         "<i>Ссылка действует 20 минут и может быть использована один раз. Токены "
-        "хранятся в базе в зашифрованном виде.</i>"
+        "хранятся в базе в зашифрованном виде. Чтобы подключить ещё один аккаунт этой "
+        "платформы, снова нажмите «➕ Добавить аккаунт» — прежние аккаунты сохранятся.</i>"
     )

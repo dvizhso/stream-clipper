@@ -1,4 +1,9 @@
-"""Постановка публикаций в очередь, их выполнение и восстановление после сбоев."""
+"""Постановка публикаций в очередь, их выполнение и восстановление после сбоев.
+
+Публикация привязана к конкретному аккаунту платформы (Publication.account_id):
+на одну платформу можно подключить несколько аккаунтов и публиковать нарезку
+в выбранный или активный аккаунт.
+"""
 
 from __future__ import annotations
 
@@ -26,14 +31,21 @@ from app.publishing.publisher import (
     PublishingError,
     publish_publication,
 )
+from app.services import account_service
 from app.services.settings_service import get_all_settings
 
 logger = logging.getLogger(__name__)
 
-PLATFORM_NAMES: dict[str, str] = {"tiktok": "TikTok", "instagram": "Instagram"}
+PLATFORM_NAMES: dict[str, str] = {
+    "tiktok": "TikTok",
+    "instagram": "Instagram",
+    "youtube": "YouTube Shorts",
+}
+PLATFORMS: tuple[str, ...] = tuple(PLATFORM_NAMES)
 _PLATFORM_SETTING = {
     "tiktok": "tiktok_publishing_enabled",
     "instagram": "instagram_publishing_enabled",
+    "youtube": "youtube_publishing_enabled",
 }
 INTERRUPTED_MESSAGE = (
     "Публикация была прервана перезапуском бота. Проверьте аккаунт платформы вручную: "
@@ -43,6 +55,19 @@ INTERRUPTED_MESSAGE = (
 
 class PublicationError(RuntimeError):
     """Ошибка действия с публикацией (русский текст для пользователя)."""
+
+
+@dataclass(frozen=True)
+class AccountPublicationOption:
+    """Аккаунт платформы и статус публикации нарезки в него."""
+
+    account_id: int
+    account_name: str
+    is_active: bool
+    connection_status: str
+    publication_status: str | None = None
+    publication_error: str | None = None
+    publication_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +85,44 @@ class ApprovedClipPublicationView:
     instagram_enabled: bool
     tiktok_connected: bool
     instagram_connected: bool
+    youtube_status: str | None = None
+    youtube_error: str | None = None
+    youtube_enabled: bool = False
+    youtube_connected: bool = False
+    tiktok_accounts: tuple[AccountPublicationOption, ...] = ()
+    instagram_accounts: tuple[AccountPublicationOption, ...] = ()
+    youtube_accounts: tuple[AccountPublicationOption, ...] = ()
+
+    def accounts_for(self, platform: str) -> tuple[AccountPublicationOption, ...]:
+        if platform == "tiktok":
+            return self.tiktok_accounts
+        if platform == "instagram":
+            return self.instagram_accounts
+        if platform == "youtube":
+            return self.youtube_accounts
+        return ()
+
+    def status_for(self, platform: str) -> str | None:
+        return getattr(self, f"{platform}_status", None)
+
+    def error_for(self, platform: str) -> str | None:
+        return getattr(self, f"{platform}_error", None)
+
+    def enabled_for(self, platform: str) -> bool:
+        return bool(getattr(self, f"{platform}_enabled", False))
+
+    def connected_for(self, platform: str) -> bool:
+        return bool(getattr(self, f"{platform}_connected", False))
+
+    @property
+    def has_publications(self) -> bool:
+        if any(self.status_for(platform) is not None for platform in PLATFORMS):
+            return True
+        return any(
+            option.publication_status is not None
+            for platform in PLATFORMS
+            for option in self.accounts_for(platform)
+        )
 
 
 def _add_event(session: Session, clip_id: int, action: str, details: dict | None = None) -> None:
@@ -67,8 +130,13 @@ def _add_event(session: Session, clip_id: int, action: str, details: dict | None
 
 
 def connected_accounts(session: Session) -> dict[str, SocialAccount]:
-    accounts = session.scalars(select(SocialAccount)).all()
-    return {account.platform: account for account in accounts}
+    """Активные (или первые подключённые) аккаунты каждой платформы."""
+    result: dict[str, SocialAccount] = {}
+    for platform in PLATFORMS:
+        account = account_service.get_active_account(session, platform)
+        if account is not None:
+            result[platform] = account
+    return result
 
 
 def refresh_clip_publication_status(session: Session, clip_id: int) -> str | None:
@@ -96,8 +164,13 @@ def refresh_clip_publication_status(session: Session, clip_id: int) -> str | Non
     return clip.status
 
 
-def queue_publication(session: Session, clip_id: int, platform: str) -> Publication:
-    """Явное подтверждение публикации: создаёт/сбрасывает запись и ставит в очередь."""
+def queue_publication(
+    session: Session,
+    clip_id: int,
+    platform: str,
+    account_id: int | None = None,
+) -> Publication:
+    """Явное подтверждение публикации в выбранный (или активный) аккаунт платформы."""
     if platform not in PLATFORM_NAMES:
         raise PublicationError("Неизвестная платформа публикации.")
     clip = session.get(Clip, clip_id)
@@ -116,35 +189,65 @@ def queue_publication(session: Session, clip_id: int, platform: str) -> Publicat
         )
     if not clip.file_path:
         raise PublicationError("У нарезки нет готового видеофайла.")
+    label = PLATFORM_NAMES[platform]
     values = get_all_settings(session)
     if not values.get(_PLATFORM_SETTING[platform], False):
         raise PublicationError(
-            f"Публикация в {PLATFORM_NAMES[platform]} отключена. Включите её в «⚙️ Настройки»."
+            f"Публикация в {label} отключена. Включите её в «⚙️ Настройки»."
         )
-    account = session.scalar(select(SocialAccount).where(SocialAccount.platform == platform))
-    if account is None or account.connection_status != "connected":
+    account = account_service.get_account(session, platform, account_id)
+    if account is None:
         raise PublicationError(
-            f"Аккаунт {PLATFORM_NAMES[platform]} не подключён. Подключите его в разделе «📤 Публикации»."
+            f"Аккаунт {label} не подключён. Подключите его в разделе «📤 Публикации»."
+        )
+    account_name = account.account_name or label
+    if account.connection_status == "expired":
+        raise PublicationError(
+            f"Срок действия токена {label} (аккаунт {account_name}) истёк. "
+            "Подключите аккаунт заново в разделе «📤 Публикации»."
+        )
+    if account.connection_status != "connected":
+        raise PublicationError(
+            f"Аккаунт {label} ({account_name}) не подключён. Подключите его в разделе «📤 Публикации»."
         )
 
     publication = session.scalar(
         select(Publication).where(
-            Publication.clip_id == clip_id, Publication.platform == platform
+            Publication.clip_id == clip_id,
+            Publication.platform == platform,
+            Publication.account_id == account.id,
         )
     )
+    if publication is None:
+        # Старые записи без привязки к аккаунту переиспользуем для активного аккаунта.
+        legacy = session.scalar(
+            select(Publication).where(
+                Publication.clip_id == clip_id,
+                Publication.platform == platform,
+                Publication.account_id.is_(None),
+            )
+        )
+        if legacy is not None:
+            legacy.account_id = account.id
+            legacy.account_name = account.account_name
+            publication = legacy
+            session.flush()
+
     if publication is not None:
         if publication.status == "published":
             raise PublicationError(
-                f"Нарезка уже опубликована в {PLATFORM_NAMES[platform]} — повторная публикация не нужна."
+                f"Нарезка уже опубликована в {label} (аккаунт {account_name}) — повторная публикация не нужна."
             )
         if publication.status == "publishing":
-            raise PublicationError(f"Публикация в {PLATFORM_NAMES[platform]} уже выполняется.")
+            raise PublicationError(f"Публикация в {label} (аккаунт {account_name}) уже выполняется.")
         if publication.status == "pending":
             raise PublicationError(
-                f"Публикация в {PLATFORM_NAMES[platform]} уже подтверждена и ожидает выполнения."
+                f"Публикация в {label} (аккаунт {account_name}) уже подтверждена и ожидает выполнения."
             )
         # failed → явная повторная попытка
         publication.status = "pending"
+        publication.account_id = account.id
+        publication.account_name = account.account_name
         publication.error_message = None
         publication.external_post_id = None
         publication.external_url = None
@@ -153,17 +256,33 @@ def queue_publication(session: Session, clip_id: int, platform: str) -> Publicat
             session,
             clip_id,
             "publication_retry_confirmed",
-            {"platform": platform, "publication_id": publication.id},
+            {
+                "platform": platform,
+                "publication_id": publication.id,
+                "account_id": account.id,
+                "account_name": account.account_name,
+            },
         )
     else:
-        publication = Publication(clip_id=clip_id, platform=platform, status="pending")
+        publication = Publication(
+            clip_id=clip_id,
+            platform=platform,
+            status="pending",
+            account_id=account.id,
+            account_name=account.account_name,
+        )
         session.add(publication)
         session.flush()
         _add_event(
             session,
             clip_id,
             "publication_confirmed",
-            {"platform": platform, "publication_id": publication.id},
+            {
+                "platform": platform,
+                "publication_id": publication.id,
+                "account_id": account.id,
+                "account_name": account.account_name,
+            },
         )
     clip.status = "ready_to_publish"
     clip.error_message = None
@@ -187,31 +306,62 @@ def get_approved_clip_view(session: Session, clip_id: int) -> ApprovedClipPublic
         return None
     clip, moment, streamer = row
     values = get_all_settings(session)
-    accounts = connected_accounts(session)
-    publications = {
-        item.platform: item
-        for item in session.scalars(select(Publication).where(Publication.clip_id == clip_id)).all()
+    publications = list(
+        session.scalars(select(Publication).where(Publication.clip_id == clip_id)).all()
+    )
+    by_account = {
+        (item.platform, item.account_id): item
+        for item in publications
+        if item.account_id is not None
     }
-    tiktok = publications.get("tiktok")
-    instagram = publications.get("instagram")
+    legacy = {
+        item.platform: item for item in publications if item.account_id is None
+    }
+
+    platform_kwargs: dict[str, object] = {}
+    for platform in PLATFORMS:
+        accounts = account_service.visible_accounts(session, platform)
+        active = account_service.get_active_account(session, platform)
+        options: list[AccountPublicationOption] = []
+        for account in accounts:
+            item = by_account.get((platform, account.id))
+            if item is None and legacy.get(platform) is not None and active is not None and account.id == active.id:
+                item = legacy[platform]
+            options.append(
+                AccountPublicationOption(
+                    account_id=account.id,
+                    account_name=account.account_name or PLATFORM_NAMES[platform],
+                    is_active=bool(active is not None and account.id == active.id),
+                    connection_status=account.connection_status,
+                    publication_status=item.status if item is not None else None,
+                    publication_error=item.error_message if item is not None else None,
+                    publication_id=item.id if item is not None else None,
+                )
+            )
+        active_publication = None
+        if active is not None:
+            active_publication = by_account.get((platform, active.id)) or legacy.get(platform)
+        else:
+            active_publication = legacy.get(platform)
+        platform_kwargs[f"{platform}_status"] = (
+            active_publication.status if active_publication is not None else None
+        )
+        platform_kwargs[f"{platform}_error"] = (
+            active_publication.error_message if active_publication is not None else None
+        )
+        platform_kwargs[f"{platform}_enabled"] = bool(values.get(_PLATFORM_SETTING[platform], False))
+        platform_kwargs[f"{platform}_connected"] = bool(
+            active is not None and active.connection_status == "connected"
+        )
+        platform_kwargs[f"{platform}_accounts"] = tuple(options)
+
     return ApprovedClipPublicationView(
         clip_id=clip.id,
         streamer_name=streamer.username,
         score=moment.score,
         clip_status=clip.status,
         duration=clip.duration,
-        tiktok_status=tiktok.status if tiktok else None,
-        instagram_status=instagram.status if instagram else None,
-        tiktok_error=tiktok.error_message if tiktok else None,
-        instagram_error=instagram.error_message if instagram else None,
-        tiktok_enabled=bool(values["tiktok_publishing_enabled"]),
-        instagram_enabled=bool(values["instagram_publishing_enabled"]),
-        tiktok_connected=bool(
-            accounts.get("tiktok") and accounts["tiktok"].connection_status == "connected"
-        ),
-        instagram_connected=bool(
-            accounts.get("instagram") and accounts["instagram"].connection_status == "connected"
-        ),
+        **platform_kwargs,  # type: ignore[arg-type]
     )
 
 
@@ -256,7 +406,12 @@ def claim_next_pending_publication(session: Session) -> int | None:
         session,
         publication.clip_id,
         "publication_started",
-        {"platform": publication.platform, "publication_id": publication.id},
+        {
+            "platform": publication.platform,
+            "publication_id": publication.id,
+            "account_id": publication.account_id,
+            "account_name": publication.account_name,
+        },
     )
     session.flush()
     return publication.id
@@ -279,6 +434,9 @@ def mark_publication_success(session: Session, publication_id: int, outcome) -> 
             "platform": publication.platform,
             "external_post_id": outcome.external_post_id,
             "external_url": outcome.external_url,
+            "account_id": publication.account_id,
+            "account_name": publication.account_name,
+            "note": getattr(outcome, "note", None),
         },
     )
     refresh_clip_publication_status(session, publication.clip_id)
@@ -295,7 +453,12 @@ def mark_publication_failed(session: Session, publication_id: int, message: str)
         session,
         publication.clip_id,
         "publication_failed",
-        {"platform": publication.platform, "error": publication.error_message},
+        {
+            "platform": publication.platform,
+            "error": publication.error_message,
+            "account_id": publication.account_id,
+            "account_name": publication.account_name,
+        },
     )
     refresh_clip_publication_status(session, publication.clip_id)
     session.flush()
@@ -324,10 +487,12 @@ async def process_pending_publications(
             publication = session.get(Publication, publication_id) if publication_id else None
             platform = publication.platform if publication is not None else ""
             clip_id = publication.clip_id if publication is not None else 0
+            account_name = publication.account_name if publication is not None else None
         if publication_id is None:
             break
         processed += 1
         platform_name = PLATFORM_NAMES.get(platform, platform)
+        account_line = f"\nАккаунт: {account_name}" if account_name else ""
         try:
             outcome = await publish_publication(ctx, publication_id)
         except PublishingAuthError as exc:
@@ -337,7 +502,8 @@ async def process_pending_publications(
             logger.warning("Publication %s auth error: %s", publication_id, message)
             await _safe_notify(
                 notifier,
-                f"⚠️ Не удалось опубликовать нарезку #{clip_id} в {platform_name}: {message}\n"
+                f"⚠️ Не удалось опубликовать нарезку #{clip_id} в {platform_name}: {message}"
+                f"{account_line}\n"
                 "Исправьте причину и подтвердите повторную попытку в разделе «📤 Публикации».",
             )
         except PublishingError as exc:
@@ -347,7 +513,8 @@ async def process_pending_publications(
             logger.warning("Publication %s failed: %s", publication_id, message)
             await _safe_notify(
                 notifier,
-                f"⚠️ Не удалось опубликовать нарезку #{clip_id} в {platform_name}: {message}\n"
+                f"⚠️ Не удалось опубликовать нарезку #{clip_id} в {platform_name}: {message}"
+                f"{account_line}\n"
                 "Исправьте причину и подтвердите повторную попытку в разделе «📤 Публикации».",
             )
         except Exception as exc:  # noqa: BLE001
@@ -357,7 +524,8 @@ async def process_pending_publications(
                 mark_publication_failed(session, publication_id, message)
             await _safe_notify(
                 notifier,
-                f"⚠️ Не удалось опубликовать нарезку #{clip_id} в {platform_name}: {message}",
+                f"⚠️ Не удалось опубликовать нарезку #{clip_id} в {platform_name}: {message}"
+                f"{account_line}",
             )
         else:
             with ctx.session() as session:
@@ -369,10 +537,11 @@ async def process_pending_publications(
                 outcome.external_post_id,
             )
             link_line = f"\nСсылка: {outcome.external_url}" if outcome.external_url else ""
+            note_line = f"\nПримечание: {outcome.note}" if getattr(outcome, "note", None) else ""
             await _safe_notify(
                 notifier,
                 f"✅ {platform_name} подтвердил публикацию нарезки #{clip_id}.\n"
-                f"ID публикации: {outcome.external_post_id}{link_line}",
+                f"ID публикации: {outcome.external_post_id}{link_line}{account_line}{note_line}",
             )
     return processed
 

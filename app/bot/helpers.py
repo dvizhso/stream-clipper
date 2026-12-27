@@ -9,6 +9,18 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 logger = logging.getLogger(__name__)
 
+ALERT_MAX_CHARS = 200
+
+
+def short_alert(text: str, limit: int = ALERT_MAX_CHARS) -> str:
+    """Обрезает текст алерта под лимит answerCallbackQuery (200 символов)."""
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    flat = text.replace("\n", " ").replace("\r", " ")
+    cut = flat[: limit - 1].rstrip()
+    return cut + "…"
+
 
 async def safe_edit(
     callback: CallbackQuery,

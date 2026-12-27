@@ -324,7 +324,7 @@ def test_queue_publication_requires_approval_settings_and_account(tmp_path):
                 queue_publication(session, clip_id, "tiktok")
             # Неизвестная платформа
             with pytest.raises(PublicationError, match="Неизвестная платформа"):
-                queue_publication(session, clip_id, "youtube")
+                queue_publication(session, clip_id, "facebook")
 
         _enable(ctx, "tiktok")
         with ctx.session() as session:

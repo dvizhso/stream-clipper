@@ -11,7 +11,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from app.bot import texts
-from app.bot.helpers import safe_edit
+from app.bot.helpers import safe_edit, short_alert
 from app.bot.keyboards import cancel_keyboard
 from app.bot.views import (
     get_clip_banner_select_view,
@@ -144,7 +144,7 @@ async def approve_clip_action(callback: CallbackQuery, app: AppContext, state: F
         with app.session() as session:
             clip_service.approve_clip(session, clip_id)
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s approved", clip_id)
     card = get_clip_card(app, clip_id)
@@ -186,7 +186,7 @@ async def reject_clip_action(callback: CallbackQuery, app: AppContext, state: FS
         with app.session() as session:
             clip_service.reject_clip(session, clip_id)
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s rejected", clip_id)
     card = get_clip_card(app, clip_id)
@@ -206,7 +206,7 @@ async def save_clip_without_publishing(callback: CallbackQuery, app: AppContext,
         with app.session() as session:
             clip_service.save_without_publishing(session, clip_id)
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s saved without publishing", clip_id)
     card = get_clip_card(app, clip_id)
@@ -226,7 +226,7 @@ async def retry_clip_action(callback: CallbackQuery, app: AppContext, state: FSM
         with app.session() as session:
             clip_service.retry_clip(session, clip_id)
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s render retry requested", clip_id)
     card = get_clip_card(app, clip_id)
@@ -267,7 +267,7 @@ async def trim_clip(callback: CallbackQuery, app: AppContext, state: FSMContext)
             else:
                 clip_service.adjust_end(session, clip_id, float(delta))
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s trimmed: %s %+s", clip_id, edge, delta)
     await _after_change(
@@ -289,7 +289,7 @@ async def cycle_crop(callback: CallbackQuery, app: AppContext, state: FSMContext
         with app.session() as session:
             value = clip_service.cycle_crop_template(session, clip_id)
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s crop_template=%s", clip_id, value)
     label = texts.CROP_TEMPLATE_NAMES.get(value, value)
@@ -307,7 +307,7 @@ async def toggle_subs(callback: CallbackQuery, app: AppContext, state: FSMContex
         with app.session() as session:
             enabled = clip_service.toggle_subtitles(session, clip_id)
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s subtitles=%s", clip_id, enabled)
     await _after_change(
@@ -326,7 +326,7 @@ async def cycle_style(callback: CallbackQuery, app: AppContext, state: FSMContex
         with app.session() as session:
             value = clip_service.cycle_subtitle_style(session, clip_id)
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s subtitle_style=%s", clip_id, value)
     label = texts.SUBTITLE_STYLE_NAMES.get(value, value)
@@ -366,7 +366,7 @@ async def set_clip_banner(callback: CallbackQuery, app: AppContext, state: FSMCo
         with app.session() as session:
             clip_service.set_banner(session, clip_id, banner_id)
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s banner set to %s", clip_id, banner_id)
     view = get_clip_banner_select_view(app, clip_id)
@@ -386,7 +386,7 @@ async def cycle_clip_banner_placement(callback: CallbackQuery, app: AppContext, 
         with app.session() as session:
             value = clip_service.cycle_banner_placement(session, clip_id)
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s banner_placement=%s", clip_id, value)
     view = get_clip_banner_select_view(app, clip_id)
@@ -407,7 +407,7 @@ async def remove_clip_banner(callback: CallbackQuery, app: AppContext, state: FS
         with app.session() as session:
             clip_service.set_banner(session, clip_id, None)
     except clip_service.ClipError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     logger.info("Clip %s banner removed", clip_id)
     view = get_clip_banner_select_view(app, clip_id)
@@ -460,7 +460,7 @@ async def cycle_clip_description(callback: CallbackQuery, app: AppContext, state
         with app.session() as session:
             metadata_service.cycle_description(session, clip_id)
     except metadata_service.MetadataError as exc:
-        await callback.answer(f"⚠️ {exc}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {exc}"), show_alert=True)
         return
     view = get_clip_metadata_view(app, clip_id)
     if view is not None:

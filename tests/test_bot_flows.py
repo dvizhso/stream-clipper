@@ -34,7 +34,7 @@ from app.models import (
 )
 from app.models.base import utcnow
 from app.publishing.tokens import encrypt_json
-from app.services.settings_service import get_setting
+from app.services.settings_service import get_setting, set_setting
 from tests.conftest import OWNER_ID, make_settings, seed_ready_clip
 from tests.fake_telegram import FakeTelegramServer
 
@@ -490,6 +490,183 @@ def test_owner_full_workflow_via_fake_telegram(tmp_path):
             assert "1" in stats_section["text"]
 
             # Никаких неожиданных методов Bot API и необработанных ошибок
+            assert server.unknown_methods == []
+            assert not polling_task.done(), "polling завершился с ошибкой"
+        finally:
+            polling_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await polling_task
+            await bot.session.close()
+            ctx.dispose()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_multi_account_switch_and_target_choice_via_fake_telegram(tmp_path):
+    """Переключение активного аккаунта и публикация в выбранный аккаунт через бота."""
+
+    async def scenario() -> None:
+        base_settings = make_settings(tmp_path)
+        server = FakeTelegramServer(base_settings.bot_token.get_secret_value())
+        base_url = await server.start()
+        settings = make_settings(
+            tmp_path,
+            telegram_api_base_url=base_url,
+            token_encryption_key=Fernet.generate_key().decode("ascii"),
+        )
+        ctx = bootstrap(settings)
+        bot = create_bot(settings)
+        dp = build_dispatcher(ctx)
+        polling_task = asyncio.create_task(
+            dp.start_polling(
+                bot,
+                polling_timeout=1,
+                allowed_updates=dp.resolve_used_update_types(),
+                handle_signals=False,
+                close_bot_session=True,
+            )
+        )
+
+        async def wait_sent(n: int, what: str = "сообщение") -> dict:
+            await _wait_for(lambda: len(server.sent_messages) >= n, description=f"{what} (#{n})")
+            return server.sent_messages[n - 1]
+
+        async def wait_edited(n: int, what: str = "редактирование") -> dict:
+            await _wait_for(lambda: len(server.edited_messages) >= n, description=f"{what} (#{n})")
+            return server.edited_messages[n - 1]
+
+        async def wait_answer(n: int, what: str = "ответ на кнопку") -> dict:
+            await _wait_for(lambda: len(server.callback_answers) >= n, description=f"{what} (#{n})")
+            return server.callback_answers[n - 1]
+
+        try:
+            await _wait_for(lambda: "getUpdates" in server.methods(), description="запуск polling")
+            clip_id = seed_ready_clip(ctx, status="approved", hashtags=["funny", "shorts"])
+            with ctx.session() as session:
+                set_setting(session, "youtube_publishing_enabled", True)
+                first = SocialAccount(
+                    platform="youtube",
+                    account_name="First Channel",
+                    external_account_id="UC-first",
+                    encrypted_tokens=encrypt_json(
+                        settings, {"access_token": "yt-access", "refresh_token": "yt-refresh"}
+                    ),
+                    token_expires_at=utcnow() + timedelta(days=1),
+                    connection_status="connected",
+                    is_active=True,
+                )
+                second = SocialAccount(
+                    platform="youtube",
+                    account_name="Second Channel",
+                    external_account_id="UC-second",
+                    encrypted_tokens=encrypt_json(
+                        settings, {"access_token": "yt-access-2", "refresh_token": "yt-refresh-2"}
+                    ),
+                    token_expires_at=utcnow() + timedelta(days=1),
+                    connection_status="connected",
+                    is_active=False,
+                )
+                session.add_all([first, second])
+                session.flush()
+                first_id, second_id = first.id, second.id
+
+            # Оба аккаунта видны в разделе «📤 Публикации»
+            server.push_message(OWNER_ID, MENU_PUBLICATIONS)
+            pubs = await wait_sent(1, "раздел публикаций")
+            assert "First Channel" in pubs["text"]
+            assert "Second Channel" in pubs["text"]
+            assert "аккаунтов: 2" in pubs["text"]
+            data = _inline_callback_data(pubs["reply_markup"])
+            assert f"pub:active:youtube:{second_id}" in data
+            assert f"pub:active:youtube:{first_id}" in data
+            assert f"pub:disconnect:youtube:{first_id}" in data
+            assert f"pub:disconnect:youtube:{second_id}" in data
+            assert "pub:connect:youtube" in data
+
+            # Переключение активного аккаунта на второй
+            server.push_callback(OWNER_ID, f"pub:active:youtube:{second_id}", message_id=9101)
+            switched = await wait_edited(1, "переключение активного аккаунта")
+            ans = await wait_answer(1)
+            assert "Активный аккаунт YouTube Shorts: Second Channel" in switched["text"]
+            assert "Second Channel" in ans["text"]
+            with ctx.session() as session:
+                assert session.get(SocialAccount, second_id).is_active is True
+                assert session.get(SocialAccount, first_id).is_active is False
+
+            # Обновляем список и открываем экран публикации нарезки
+            server.push_callback(OWNER_ID, "pub:list", message_id=9101)
+            await wait_edited(2, "обновление раздела публикаций")
+            await wait_answer(2)
+
+            server.push_callback(OWNER_ID, f"pub:clip:{clip_id}", message_id=9101)
+            clip_view = await wait_edited(3, "экран нарезки для публикации")
+            await wait_answer(3)
+            assert "First Channel" in clip_view["text"]
+            assert "Second Channel" in clip_view["text"]
+            clip_buttons = _inline_callback_data(clip_view["reply_markup"])
+            assert f"pub:pick:{clip_id}:youtube:{first_id}" in clip_buttons
+            assert f"pub:pick:{clip_id}:youtube:{second_id}" in clip_buttons
+
+            # Выбираем конкретный (не активный) аккаунт
+            server.push_callback(
+                OWNER_ID, f"pub:pick:{clip_id}:youtube:{first_id}", message_id=9101
+            )
+            confirm = await wait_edited(4, "экран подтверждения для выбранного аккаунта")
+            await wait_answer(4)
+            assert "First Channel" in confirm["text"]
+            assert "YouTube Data API v3" in confirm["text"]
+            assert "#funny" in confirm["text"]
+            confirm_buttons = _inline_callback_data(confirm["reply_markup"])
+            assert f"pub:confirm:{clip_id}:youtube:{first_id}" in confirm_buttons
+
+            # Подтверждение уходит в выбранный аккаунт, а не в активный
+            server.push_callback(
+                OWNER_ID, f"pub:confirm:{clip_id}:youtube:{first_id}", message_id=9101
+            )
+            result_view = await wait_edited(5, "подтверждение публикации")
+            ans = await wait_answer(5)
+            assert "Публикация подтверждена и поставлена в очередь" in ans["text"]
+            assert "First Channel" in ans["text"]
+            assert "First Channel" in result_view["text"]
+            with ctx.session() as session:
+                publication = session.scalar(select(Publication).where(Publication.clip_id == clip_id))
+                assert publication is not None
+                assert publication.platform == "youtube"
+                assert publication.account_id == first_id
+                assert publication.account_name == "First Channel"
+                assert publication.status == "pending"
+                assert session.get(Clip, clip_id).status == "ready_to_publish"
+
+            # Отключение конкретного аккаунта по его id не трогает второй
+            server.push_callback(OWNER_ID, "pub:list", message_id=9101)
+            await wait_edited(6, "обновление публикаций перед отключением")
+            await wait_answer(6)
+            server.push_callback(
+                OWNER_ID, f"pub:disconnect:youtube:{first_id}", message_id=9101
+            )
+            disc = await wait_edited(7, "подтверждение отключения")
+            await wait_answer(7)
+            assert "First Channel" in disc["text"]
+            assert f"pub:disconnectdo:youtube:{first_id}" in _inline_callback_data(disc["reply_markup"])
+
+            server.push_callback(
+                OWNER_ID, f"pub:disconnectdo:youtube:{first_id}", message_id=9101
+            )
+            disc_view = await wait_edited(8, "отключение аккаунта")
+            ans = await wait_answer(8)
+            assert "Аккаунт YouTube Shorts отключён" in ans["text"]
+            assert "First Channel" in ans["text"]
+            assert "Second Channel" in disc_view["text"]
+            assert "pub:connect:youtube" in _inline_callback_data(disc_view["reply_markup"])
+            with ctx.session() as session:
+                first = session.get(SocialAccount, first_id)
+                second = session.get(SocialAccount, second_id)
+                assert first.connection_status == "disconnected"
+                assert first.encrypted_tokens is None
+                assert second.connection_status == "connected"
+                assert second.is_active is True
+
             assert server.unknown_methods == []
             assert not polling_task.done(), "polling завершился с ошибкой"
         finally:

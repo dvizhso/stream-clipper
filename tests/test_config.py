@@ -59,3 +59,44 @@ def test_api_base_url_rejects_other_schemes():
             owner_telegram_id=1,
             telegram_api_base_url="ftp://127.0.0.1:8081",
         )
+
+
+def test_youtube_settings_defaults_and_validation():
+    settings = Settings(_env_file=None, bot_token=TEST_BOT_TOKEN, owner_telegram_id=1)
+    assert settings.youtube_configured is False
+    assert settings.youtube_privacy_status == "private"
+    assert settings.youtube_category_id == "22"
+    assert settings.youtube_redirect_uri == "http://localhost:8080/youtube/callback"
+
+    configured = Settings(
+        _env_file=None,
+        bot_token=TEST_BOT_TOKEN,
+        owner_telegram_id=1,
+        youtube_client_id="client-id",
+        youtube_client_secret="super-secret",
+        youtube_privacy_status="PUBLIC",
+        youtube_category_id="24",
+    )
+    assert configured.youtube_configured is True
+    assert configured.youtube_privacy_status == "public"
+    assert configured.youtube_category_id == "24"
+    assert "super-secret" not in repr(configured)
+    assert "super-secret" not in str(configured)
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            bot_token=TEST_BOT_TOKEN,
+            owner_telegram_id=1,
+            youtube_privacy_status="friends_only",
+        )
+    assert "YOUTUBE_PRIVACY_STATUS" in describe_config_error(exc_info.value)
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            bot_token=TEST_BOT_TOKEN,
+            owner_telegram_id=1,
+            youtube_category_id="people-and-blogs",
+        )
+    assert "YOUTUBE_CATEGORY_ID" in describe_config_error(exc_info.value)

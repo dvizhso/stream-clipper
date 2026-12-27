@@ -11,7 +11,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from app.bot import texts
-from app.bot.helpers import safe_edit
+from app.bot.helpers import safe_edit, short_alert
 from app.bot.keyboards import (
     cancel_keyboard,
     main_menu_keyboard,
@@ -413,7 +413,7 @@ async def verify_streamer_permission(callback: CallbackQuery, app: AppContext, s
         except svc.StreamerError as exc:
             error = str(exc)
     if error:
-        await callback.answer(f"⚠️ {error}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {error}"), show_alert=True)
         return
     logger.info("Streamer %s permission verified", streamer_id)
     await _refresh_card(callback, app, streamer_id)
@@ -500,7 +500,7 @@ async def delete_streamer(callback: CallbackQuery, app: AppContext, state: FSMCo
         except svc.StreamerError as exc:
             error = str(exc)
     if error:
-        await callback.answer(f"⚠️ {error}", show_alert=True)
+        await callback.answer(short_alert(f"⚠️ {error}"), show_alert=True)
         return
     logger.info("Streamer %s deleted", streamer_id)
     text, keyboard = get_streamers_view(app)

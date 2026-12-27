@@ -103,7 +103,7 @@ def test_oauth_state_is_one_time_and_expires(tmp_path):
 
             # Неизвестная платформа
             with pytest.raises(OAuthError, match="Неизвестная платформа"):
-                create_authorization_url(ctx.settings, session, "youtube")
+                create_authorization_url(ctx.settings, session, "facebook")
 
         unconfigured = _make_ctx(tmp_path / "unconfigured")
         try:

@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -13,26 +14,32 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin
 
-PLATFORMS = ("tiktok", "instagram")
+PLATFORMS = ("tiktok", "instagram", "youtube")
 PUBLICATION_STATUSES = ("pending", "publishing", "published", "failed")
 OAUTH_STATE_TTL_MINUTES = 20
 
 
 class SocialAccount(TimestampMixin, Base):
-    """OAuth-подключение аккаунта TikTok или Instagram.
+    """OAuth-подключение аккаунта TikTok, Instagram или YouTube.
 
+    На одну платформу можно подключить несколько аккаунтов. Аккаунт с
+    is_active=True используется для публикаций по умолчанию (владелец может
+    переключать активный аккаунт в разделе «📤 Публикации»).
     Токены хранятся только в зашифрованном виде (encrypted_tokens).
     """
 
     __tablename__ = "social_accounts"
     __table_args__ = (
-        UniqueConstraint("platform", name="uq_social_accounts_platform"),
-        CheckConstraint("platform IN ('tiktok', 'instagram')", name="platform"),
+        UniqueConstraint(
+            "platform", "external_account_id", name="uq_social_accounts_platform_external"
+        ),
+        CheckConstraint("platform IN ('tiktok', 'instagram', 'youtube')", name="platform"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -42,15 +49,20 @@ class SocialAccount(TimestampMixin, Base):
     encrypted_tokens: Mapped[str | None] = mapped_column(Text)
     token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     connection_status: Mapped[str] = mapped_column(String(16), nullable=False, default="disconnected")
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
 
 
 class Publication(TimestampMixin, Base):
-    """Попытка публикации нарезки на платформе."""
+    """Попытка публикации нарезки на платформе в конкретный аккаунт."""
 
     __tablename__ = "publications"
     __table_args__ = (
-        UniqueConstraint("clip_id", "platform", name="uq_publications_clip_platform"),
-        CheckConstraint("platform IN ('tiktok', 'instagram')", name="platform"),
+        UniqueConstraint(
+            "clip_id", "platform", "account_id", name="uq_publications_clip_platform_account"
+        ),
+        CheckConstraint("platform IN ('tiktok', 'instagram', 'youtube')", name="platform"),
         CheckConstraint(
             "status IN ('pending', 'publishing', 'published', 'failed')", name="status"
         ),
@@ -61,6 +73,12 @@ class Publication(TimestampMixin, Base):
         ForeignKey("clips.id", ondelete="CASCADE"), nullable=False, index=True
     )
     platform: Mapped[str] = mapped_column(String(16), nullable=False)
+    account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("social_accounts.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # Снимок имени аккаунта на момент публикации — остаётся в истории,
+    # даже если аккаунт позже отключён.
+    account_name: Mapped[str | None] = mapped_column(String(128))
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
     external_post_id: Mapped[str | None] = mapped_column(String(128))
     external_url: Mapped[str | None] = mapped_column(Text)
@@ -68,10 +86,11 @@ class Publication(TimestampMixin, Base):
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     clip: Mapped["Clip"] = relationship(back_populates="publications")  # type: ignore[name-defined]
+    account: Mapped["SocialAccount | None"] = relationship()
 
 
 class OAuthState(TimestampMixin, Base):
-    """Одноразовый state для OAuth-авторизации TikTok/Instagram."""
+    """Одноразовый state для OAuth-авторизации TikTok/Instagram/YouTube."""
 
     __tablename__ = "oauth_states"
 

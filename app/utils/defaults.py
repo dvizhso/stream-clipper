@@ -110,6 +110,11 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         default=False,
         is_toggle=True,
     ),
+    "youtube_publishing_enabled": SettingSpec(
+        key="youtube_publishing_enabled",
+        default=False,
+        is_toggle=True,
+    ),
 }
 
 # Порядок отображения настроек в интерфейсе

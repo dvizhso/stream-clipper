@@ -81,6 +81,7 @@ class PublicationView:
     created_at: datetime | None
     external_url: str | None = None
     external_post_id: str | None = None
+    account_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,8 @@ class SocialAccountView:
     platform: str
     account_name: str | None
     connection_status: str
+    id: int = 0
+    is_active: bool = False
 
 
 def list_pending_clips(session: Session, limit: int = 10) -> list[PendingClipView]:
@@ -212,16 +215,25 @@ def list_recent_metadata(session: Session, limit: int = 3) -> list[MetadataView]
     ]
 
 
-def list_social_accounts(session: Session) -> dict[str, SocialAccountView]:
-    accounts = session.scalars(select(SocialAccount)).all()
-    return {
-        account.platform: SocialAccountView(
-            platform=account.platform,
-            account_name=account.account_name,
-            connection_status=account.connection_status,
+def list_social_accounts(session: Session) -> dict[str, list[SocialAccountView]]:
+    """Видимые (подключённые или требующие переподключения) аккаунты по платформам."""
+    rows = session.scalars(
+        select(SocialAccount)
+        .where(SocialAccount.connection_status != "disconnected")
+        .order_by(SocialAccount.platform.asc(), SocialAccount.id.asc())
+    ).all()
+    grouped: dict[str, list[SocialAccountView]] = {}
+    for account in rows:
+        grouped.setdefault(account.platform, []).append(
+            SocialAccountView(
+                id=account.id,
+                platform=account.platform,
+                account_name=account.account_name,
+                connection_status=account.connection_status,
+                is_active=bool(account.is_active),
+            )
         )
-        for account in accounts
-    }
+    return grouped
 
 
 def list_recent_publications(session: Session, limit: int = 5) -> list[PublicationView]:
@@ -240,6 +252,7 @@ def list_recent_publications(session: Session, limit: int = 5) -> list[Publicati
             created_at=row.created_at,
             external_url=row.external_url,
             external_post_id=row.external_post_id,
+            account_name=row.account_name,
         )
         for row in rows
     ]

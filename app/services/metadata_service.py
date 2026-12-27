@@ -139,5 +139,10 @@ def caption_for_clip(session: Session, clip: Clip, platform: str | None = None) 
     row = get_metadata(session, clip.id)
     if row is None:
         return ""
-    limit = 150 if platform == "tiktok" else 2200
+    if platform == "tiktok":
+        limit = 150
+    elif platform == "youtube":
+        limit = 5000
+    else:
+        limit = 2200
     return build_caption(row.description, list(row.hashtags or []), limit=limit)

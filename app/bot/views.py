@@ -161,6 +161,7 @@ def get_publications_view(app: AppContext) -> tuple[str, InlineKeyboardMarkup]:
     configured = {
         "tiktok": app.settings.tiktok_configured,
         "instagram": app.settings.instagram_configured,
+        "youtube": app.settings.youtube_configured,
     }
     return text, publications_keyboard(accounts, clips, configured)
 

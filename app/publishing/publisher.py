@@ -1,8 +1,12 @@
-"""Оркестрация публикации нарезки в TikTok или Instagram.
+"""Оркестрация публикации нарезки в TikTok, Instagram или YouTube Shorts.
 
 Публикация запускается только по подтверждённой записи Publication со статусом
 pending (её создаёт владелец кнопкой «Подтвердить публикацию»). Успех фиксируется
 только после подтверждения со стороны API платформы.
+
+Каждая запись Publication привязана к конкретному аккаунту (account_id):
+владелец может подключить несколько аккаунтов одной платформы, переключать
+активный аккаунт и публиковать нарезку в каждый из них.
 """
 
 from __future__ import annotations
@@ -16,11 +20,23 @@ from sqlalchemy import select
 
 from app.context import AppContext
 from app.metadata.captions import build_caption
-from app.models import Clip, ClipMetadata, ClipSettings, Publication, SocialAccount
+from app.models import Clip, ClipMetadata, Publication, SocialAccount
 from app.models.base import utcnow
 from app.publishing.instagram import InstagramAPIError, InstagramClient
 from app.publishing.tiktok import TikTokAPIError, TikTokClient
 from app.publishing.tokens import TokenCryptoError, decrypt_json, encrypt_json
+from app.publishing.youtube import (
+    YouTubeAPIError,
+    YouTubeClient,
+    build_short_description,
+    build_short_tags,
+    build_short_title,
+)
+from app.services.account_service import (
+    PLATFORM_NAMES,
+    ensure_active_account,
+    get_account as resolve_account,
+)
 from app.services.settings_service import get_all_settings
 from app.services.storage import storage_path
 
@@ -40,6 +56,15 @@ class PublishOutcome:
     platform: str
     external_post_id: str
     external_url: str | None = None
+    note: str | None = None
+
+
+def _caption_limit(platform: str) -> int:
+    if platform == "tiktok":
+        return 150
+    if platform == "youtube":
+        return 5000
+    return 2200
 
 
 def _caption_for(session, clip_id: int, *, limit: int) -> str:
@@ -80,6 +105,21 @@ def _instagram_client(settings) -> InstagramClient:
     )
 
 
+def _youtube_client(settings) -> YouTubeClient:
+    if not settings.youtube_configured:
+        raise PublishingAuthError(
+            "YouTube не настроен: заполните YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET и "
+            "YOUTUBE_REDIRECT_URI в .env."
+        )
+    return YouTubeClient(
+        settings.youtube_client_id or "",
+        settings.youtube_client_secret.get_secret_value() if settings.youtube_client_secret else "",
+        api_base_url=settings.youtube_api_base_url,
+        oauth_base_url=settings.youtube_oauth_base_url or "https://oauth2.googleapis.com",
+        redirect_uri=settings.youtube_redirect_uri or "",
+    )
+
+
 def _as_utc(value: datetime | None) -> datetime | None:
     """SQLite возвращает даты без часового пояса — приводим к UTC для сравнений."""
     if value is None:
@@ -89,19 +129,43 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.astimezone(timezone.utc)
 
 
-def _load_account(session, platform: str) -> SocialAccount:
-    account = session.scalar(select(SocialAccount).where(SocialAccount.platform == platform))
-    if account is None or account.connection_status == "disconnected":
+def _load_account(session, platform: str, account_id: int | None = None) -> SocialAccount:
+    label = PLATFORM_NAMES.get(platform, platform)
+    account = resolve_account(session, platform, account_id)
+    if account is None:
+        if account_id is not None:
+            raise PublishingAuthError(
+                f"Аккаунт {label}, в который была поставлена публикация, не найден или отключён. "
+                "Выберите аккаунт в «📤 Публикации» и подтвердите публикацию заново."
+            )
         raise PublishingAuthError(
-            f"Аккаунт {platform} не подключён. Откройте «📤 Публикации» и подключите его."
+            f"Аккаунт {label} не подключён. Откройте «📤 Публикации» и подключите его."
         )
+    name = account.account_name or label
     if account.connection_status == "expired":
         raise PublishingAuthError(
-            f"Срок действия токена {platform} истёк. Подключите аккаунт заново в разделе «📤 Публикации»."
+            f"Срок действия токена {label} (аккаунт {name}) истёк. Подключите аккаунт заново "
+            "в разделе «📤 Публикации»."
+        )
+    if account.connection_status != "connected":
+        raise PublishingAuthError(
+            f"Аккаунт {label} ({name}) не подключён. Подключите его в разделе «📤 Публикации»."
         )
     if not account.encrypted_tokens:
-        raise PublishingAuthError(f"Для аккаунта {platform} нет сохранённых токенов. Подключите его заново.")
+        raise PublishingAuthError(
+            f"Для аккаунта {label} ({name}) нет сохранённых токенов. Подключите его заново."
+        )
     return account
+
+
+def _mark_account_expired(ctx: AppContext, account_id: int) -> None:
+    """Помечает аккаунт как требующий переподключения и выбирает другой активный."""
+    with ctx.session() as session:
+        account = session.get(SocialAccount, account_id)
+        if account is None:
+            return
+        account.connection_status = "expired"
+        ensure_active_account(session, account.platform)
 
 
 async def publish_publication(ctx: AppContext, publication_id: int) -> PublishOutcome:
@@ -123,7 +187,7 @@ async def publish_publication(ctx: AppContext, publication_id: int) -> PublishOu
             raise PublishingError("Некорректный путь к файлу нарезки.") from exc
         if not clip_path.exists():
             raise PublishingError("Файл нарезки не найден в storage/clips.")
-        account = _load_account(session, platform)
+        account = _load_account(session, platform, publication.account_id)
         try:
             tokens = decrypt_json(settings, account.encrypted_tokens or "")
         except TokenCryptoError as exc:
@@ -133,14 +197,26 @@ async def publish_publication(ctx: AppContext, publication_id: int) -> PublishOu
             raise PublishingError("Публикация в TikTok отключена в настройках.")
         if platform == "instagram" and not values["instagram_publishing_enabled"]:
             raise PublishingError("Публикация в Instagram отключена в настройках.")
-        caption = _caption_for(
-            session, clip.id, limit=150 if platform == "tiktok" else 2200
-        )
+        if platform == "youtube" and not values.get("youtube_publishing_enabled", False):
+            raise PublishingError("Публикация в YouTube Shorts отключена в настройках.")
+        caption = _caption_for(session, clip.id, limit=_caption_limit(platform))
+        meta_row = session.scalar(select(ClipMetadata).where(ClipMetadata.clip_id == clip.id))
+        title_hint = meta_row.title if meta_row is not None else None
+        hashtags = list(meta_row.hashtags or []) if meta_row is not None else []
         clip_duration = clip.duration
+        clip_id = clip.id
         account_id = account.id
+        account_name = account.account_name
         ig_user_id = account.external_account_id
         expires_at = _as_utc(account.token_expires_at)
         now = utcnow()
+        # Старые записи без привязки к аккаунту привязываем к текущему активному,
+        # чтобы история публикаций знала, куда ушло видео.
+        if publication.account_id != account.id:
+            publication.account_id = account.id
+        if not publication.account_name:
+            publication.account_name = account_name
+        session.flush()
 
     if platform == "tiktok":
         outcome = await _publish_tiktok(
@@ -155,7 +231,23 @@ async def publish_publication(ctx: AppContext, publication_id: int) -> PublishOu
             raise PublishingAuthError(
                 "Срок действия токена Instagram истёк. Подключите аккаунт заново в разделе «📤 Публикации»."
             )
-        outcome = await _publish_instagram(ctx, tokens, ig_user_id, clip_path, clip.id, caption)
+        outcome = await _publish_instagram(
+            ctx, account_id, tokens, ig_user_id, clip_path, clip_id, caption
+        )
+    elif platform == "youtube":
+        outcome = await _publish_youtube(
+            ctx,
+            account_id,
+            tokens,
+            clip_path,
+            title=build_short_title(title_hint, caption),
+            description=build_short_description(caption, hashtags),
+            tags=build_short_tags(hashtags),
+            expires_at=expires_at,
+            now=now,
+        )
+    else:
+        raise PublishingError("Неизвестная платформа публикации.")
 
     with ctx.session() as session:
         account = session.get(SocialAccount, account_id)
@@ -214,10 +306,7 @@ async def _publish_tiktok(
             message = str(exc)
             lowered = message.lower()
             if "access_token" in lowered or "scope" in lowered or "unauthorized" in lowered or "401" in lowered:
-                with ctx.session() as session:
-                    account = session.get(SocialAccount, account_id)
-                    if account is not None:
-                        account.connection_status = "expired"
+                _mark_account_expired(ctx, account_id)
                 raise PublishingAuthError(
                     f"TikTok отклонил токен доступа. Подключите аккаунт заново. ({message})"
                 ) from exc
@@ -233,6 +322,7 @@ async def _publish_tiktok(
 
 async def _publish_instagram(
     ctx: AppContext,
+    account_id: int,
     tokens: dict,
     ig_user_id: str,
     clip_path,
@@ -279,12 +369,7 @@ async def _publish_instagram(
             message = str(exc)
             lowered = message.lower()
             if "access token" in lowered or "токен" in lowered or "session" in lowered or "oauth" in lowered:
-                with ctx.session() as session:
-                    account = session.scalar(
-                        select(SocialAccount).where(SocialAccount.platform == "instagram")
-                    )
-                    if account is not None:
-                        account.connection_status = "expired"
+                _mark_account_expired(ctx, account_id)
                 raise PublishingAuthError(
                     f"Instagram отклонил токен доступа. Подключите аккаунт заново. ({message})"
                 ) from exc
@@ -293,6 +378,103 @@ async def _publish_instagram(
             platform="instagram",
             external_post_id=result.media_id,
             external_url=result.external_url,
+        )
+    finally:
+        await client.close()
+
+
+async def _publish_youtube(
+    ctx: AppContext,
+    account_id: int,
+    tokens: dict,
+    clip_path,
+    *,
+    title: str,
+    description: str,
+    tags: list[str],
+    expires_at: datetime | None,
+    now: datetime,
+) -> PublishOutcome:
+    settings = ctx.settings
+    access_token = str(tokens.get("access_token") or "")
+    refresh_token = tokens.get("refresh_token")
+    if not access_token and not refresh_token:
+        raise PublishingAuthError("В сохранённых данных YouTube нет токена. Подключите аккаунт заново.")
+    client = _youtube_client(settings)
+    try:
+        # Google выдаёт короткоживущий access_token (обычно на 1 час), поэтому
+        # обновляем его заранее через refresh_token.
+        needs_refresh = bool(refresh_token) and (
+            not access_token or expires_at is None or expires_at <= now + timedelta(minutes=5)
+        )
+        if needs_refresh:
+            try:
+                refreshed = await client.refresh_tokens(str(refresh_token))
+            except YouTubeAPIError as exc:
+                message = str(exc)
+                lowered = message.lower()
+                if any(
+                    marker in lowered
+                    for marker in ("invalid_grant", "revoked", "400", "401", "invalid_request")
+                ):
+                    _mark_account_expired(ctx, account_id)
+                    raise PublishingAuthError(
+                        "Не удалось обновить токен YouTube: доступ отозван или истёк. "
+                        f"Подключите аккаунт заново. ({message})"
+                    ) from exc
+                raise PublishingError(f"Не удалось обновить токен YouTube: {message}") from exc
+            access_token = refreshed.access_token
+            tokens = {
+                **tokens,
+                "access_token": refreshed.access_token,
+                "refresh_token": refreshed.refresh_token or refresh_token,
+                "scope": refreshed.scope or tokens.get("scope"),
+            }
+            with ctx.session() as session:
+                account = session.get(SocialAccount, account_id)
+                if account is not None:
+                    account.encrypted_tokens = encrypt_json(settings, tokens)
+                    account.token_expires_at = utcnow() + timedelta(
+                        seconds=max(60, refreshed.expires_in or 3600)
+                    )
+                    account.connection_status = "connected"
+        if not access_token:
+            raise PublishingAuthError("В сохранённых данных YouTube нет access_token. Подключите аккаунт заново.")
+
+        try:
+            result = await client.upload_short(
+                access_token,
+                clip_path,
+                title=title,
+                description=description,
+                tags=tags,
+                privacy_status=settings.youtube_privacy_status,
+                category_id=settings.youtube_category_id,
+            )
+        except YouTubeAPIError as exc:
+            message = str(exc)
+            lowered = message.lower()
+            if any(
+                marker in lowered
+                for marker in (
+                    "401",
+                    "unauthorized",
+                    "invalid credentials",
+                    "invalid_grant",
+                    "access token",
+                    "access_token",
+                )
+            ):
+                _mark_account_expired(ctx, account_id)
+                raise PublishingAuthError(
+                    f"YouTube отклонил токен доступа. Подключите аккаунт заново. ({message})"
+                ) from exc
+            raise PublishingError(message) from exc
+        return PublishOutcome(
+            platform="youtube",
+            external_post_id=result.video_id,
+            external_url=result.external_url,
+            note=result.note,
         )
     finally:
         await client.close()

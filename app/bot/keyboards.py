@@ -21,6 +21,7 @@ from app.bot.callback_data import (
 from app.bot.texts import (
     BANNER_PLACEMENT_LABELS,
     CROP_TEMPLATE_SHORT,
+    PLATFORM_LABELS,
     SUBTITLE_STYLE_SHORT,
     settings_button_label,
 )
@@ -28,9 +29,13 @@ from app.services.banner_service import BANNER_PLACEMENT_NAMES
 from app.utils.defaults import SETTING_SPECS
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from app.services.clip_service import ClipDetail
     from app.services.content_service import BannerView, SocialAccountView, StreamerView
     from app.services.publication_service import ApprovedClipPublicationView
+
+PLATFORM_ORDER: tuple[str, ...] = ("tiktok", "instagram", "youtube")
 
 # Подписи кнопок главного меню (точные тексты из технического задания)
 MENU_NEW_CLIPS = "🎬 Новые нарезки"
@@ -63,6 +68,7 @@ _SETTINGS_ROWS: tuple[tuple[str, ...], ...] = (
     ("crop_template",),
     ("auto_description", "auto_hashtags"),
     ("tiktok_publishing_enabled", "instagram_publishing_enabled"),
+    ("youtube_publishing_enabled",),
 )
 
 
@@ -451,20 +457,50 @@ def clip_banner_select_keyboard(
 # ---------------------------------------------------------------------------
 
 
+def _short_name(name: str, limit: int = 24) -> str:
+    return name if len(name) <= limit else name[: limit - 1] + "…"
+
+
 def publications_keyboard(
-    accounts: Mapping[str, "SocialAccountView"],
+    accounts: Mapping[str, "Sequence[SocialAccountView]"],
     clips: list["ApprovedClipPublicationView"],
     configured: Mapping[str, bool],
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    for platform in ("tiktok", "instagram"):
-        label = "TikTok" if platform == "tiktok" else "Instagram"
-        account = accounts.get(platform)
-        if account is not None and account.connection_status == "connected":
-            rows.append([_data_button(f"🔌 Отключить {label}", f"pub:disconnect:{platform}")])
-        else:
-            icon = "🔗" if configured.get(platform) else "⚙️"
-            rows.append([_data_button(f"{icon} Подключить {label}", f"pub:connect:{platform}")])
+    for platform in PLATFORM_ORDER:
+        label = PLATFORM_LABELS[platform]
+        visible = [
+            account
+            for account in (accounts.get(platform) or [])
+            if account.connection_status != "disconnected"
+        ]
+        for account in visible:
+            name = _short_name(account.account_name or label)
+            if len(visible) > 1 and account.connection_status == "connected":
+                if account.is_active:
+                    rows.append([_data_button(f"⭐ Активный аккаунт: {name} ({label})", f"pub:active:{platform}:{account.id}")])
+                else:
+                    rows.append(
+                        [
+                            _data_button(
+                                f"🔄 Сделать активным: {name} ({label})",
+                                f"pub:active:{platform}:{account.id}",
+                            )
+                        ]
+                    )
+            if len(visible) == 1:
+                disconnect_cb = f"pub:disconnect:{platform}"
+                disconnect_label = f"🔌 Отключить {label}"
+            else:
+                disconnect_cb = f"pub:disconnect:{platform}:{account.id}"
+                disconnect_label = f"🔌 Отключить: {name} ({label})"
+            if account.connection_status == "expired":
+                disconnect_label = "⚠️ " + disconnect_label
+            rows.append([_data_button(disconnect_label, disconnect_cb)])
+        has_any = bool(visible)
+        icon = "➕" if has_any else ("🔗" if configured.get(platform) else "⚙️")
+        verb = "Добавить аккаунт" if has_any else "Подключить"
+        rows.append([_data_button(f"{icon} {verb} {label}", f"pub:connect:{platform}")])
     for clip in clips:
         rows.append(
             [
@@ -481,36 +517,58 @@ def publications_keyboard(
 def publication_clip_keyboard(view: "ApprovedClipPublicationView") -> InlineKeyboardMarkup:
     cid = view.clip_id
     rows: list[list[InlineKeyboardButton]] = []
-    for platform, enabled, connected, status, label in (
-        ("tiktok", view.tiktok_enabled, view.tiktok_connected, view.tiktok_status, "TikTok"),
-        ("instagram", view.instagram_enabled, view.instagram_connected, view.instagram_status, "Instagram"),
-    ):
-        if status == "published":
+    for platform in PLATFORM_ORDER:
+        if not view.enabled_for(platform):
             continue
-        if status in ("pending", "publishing"):
+        label = PLATFORM_LABELS[platform]
+        options = view.accounts_for(platform)
+        connected = [item for item in options if item.connection_status == "connected"]
+        if not connected:
             continue
-        if enabled and connected:
+        if len(connected) == 1:
+            option = connected[0]
+            status = option.publication_status
+            if status in ("published", "pending", "publishing"):
+                continue
             text = (
                 f"🔁 Повторить публикацию в {label}"
                 if status == "failed"
                 else f"📤 Опубликовать в {label}"
             )
             rows.append([_data_button(text, f"pub:pick:{cid}:{platform}")])
+            continue
+        for option in connected:
+            status = option.publication_status
+            if status in ("published", "pending", "publishing"):
+                continue
+            name = _short_name(option.account_name)
+            if status == "failed":
+                text = f"🔁 {label}: повторить — {name}"
+            else:
+                text = f"📤 {label}: {name}"
+            rows.append(
+                [_data_button(text, f"pub:pick:{cid}:{platform}:{option.account_id}")]
+            )
     rows.append([_back_button("⬅️ К публикациям", "pub:list")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def publication_confirm_keyboard(clip_id: int, platform: str) -> InlineKeyboardMarkup:
+def publication_confirm_keyboard(
+    clip_id: int, platform: str, account_id: int | None = None
+) -> InlineKeyboardMarkup:
+    confirm_cb = f"pub:confirm:{clip_id}:{platform}"
+    if account_id is not None:
+        confirm_cb += f":{account_id}"
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [_data_button("✅ Подтвердить публикацию", f"pub:confirm:{clip_id}:{platform}")],
+            [_data_button("✅ Подтвердить публикацию", confirm_cb)],
             [_back_button("⬅️ Назад", f"pub:clip:{clip_id}")],
         ]
     )
 
 
 def oauth_connect_keyboard(platform: str, url: str) -> InlineKeyboardMarkup:
-    label = "TikTok" if platform == "tiktok" else "Instagram"
+    label = PLATFORM_LABELS.get(platform, platform)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [_url_button(f"🌐 Открыть страницу авторизации {label}", url)],
@@ -519,12 +577,20 @@ def oauth_connect_keyboard(platform: str, url: str) -> InlineKeyboardMarkup:
     )
 
 
-def disconnect_confirm_keyboard(platform: str) -> InlineKeyboardMarkup:
-    label = "TikTok" if platform == "tiktok" else "Instagram"
+def disconnect_confirm_keyboard(
+    platform: str, account_id: int | None = None, account_name: str | None = None
+) -> InlineKeyboardMarkup:
+    label = PLATFORM_LABELS.get(platform, platform)
+    button_label = f"🔌 Да, отключить {label}"
+    if account_name:
+        button_label = f"🔌 Да, отключить: {_short_name(account_name)}"
+    callback = f"pub:disconnectdo:{platform}"
+    if account_id is not None:
+        callback += f":{account_id}"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                _data_button(f"🔌 Да, отключить {label}", f"pub:disconnectdo:{platform}"),
+                _data_button(button_label, callback),
                 _back_button("Отмена", "pub:list"),
             ]
         ]

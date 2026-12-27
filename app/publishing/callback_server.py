@@ -1,4 +1,4 @@
-"""Локальный HTTP-сервер: OAuth-callback TikTok/Instagram и отдача Reels для Instagram.
+"""Локальный HTTP-сервер: OAuth-callback TikTok/Instagram/YouTube и отдача Reels.
 
 Сервер работает в том же event loop, что и бот. Он не является публичным по
 умолчанию (127.0.0.1) и отдаёт только файлы из storage/exports.
@@ -33,8 +33,11 @@ def _page(title: str, body: str) -> str:
     )
 
 
+_PLATFORM_LABELS = {"tiktok": "TikTok", "instagram": "Instagram", "youtube": "YouTube"}
+
+
 def _success_page(platform: str, account_name: str) -> str:
-    label = "TikTok" if platform == "tiktok" else "Instagram"
+    label = _PLATFORM_LABELS.get(platform, platform)
     body = (
         f"<p>Аккаунт <b>{escape(label)}</b> успешно подключён"
         f"{': ' + escape(account_name) if account_name else ''}.</p>"
@@ -64,12 +67,16 @@ def create_callback_app(ctx: AppContext) -> web.Application:
     async def instagram_callback(request: web.Request) -> web.Response:
         return await _handle_callback(ctx, "instagram", request)
 
+    async def youtube_callback(request: web.Request) -> web.Response:
+        return await _handle_callback(ctx, "youtube", request)
+
     async def media(request: web.Request) -> web.StreamResponse:
         return await _serve_export(ctx, request)
 
     app.router.add_get("/health", health)
     app.router.add_get("/tiktok/callback", tiktok_callback)
     app.router.add_get("/instagram/callback", instagram_callback)
+    app.router.add_get("/youtube/callback", youtube_callback)
     # add_get в aiohttp автоматически регистрирует и HEAD для того же обработчика
     app.router.add_get("/media/{filename}", media)
     return app
@@ -176,7 +183,7 @@ async def start_callback_server(ctx: AppContext) -> web.AppRunner | None:
         await site.start()
     except OSError as exc:
         logger.warning(
-            "OAuth callback server не запущен на %s:%s (%s). Подключение TikTok/Instagram "
+            "OAuth callback server не запущен на %s:%s (%s). Подключение TikTok/Instagram/YouTube "
             "и отдача видео для Instagram будут недоступны, пока порт занят.",
             settings.oauth_callback_host,
             settings.oauth_callback_port,

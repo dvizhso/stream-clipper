@@ -121,6 +121,15 @@ class Settings(BaseSettings):
         description="Публичный HTTPS-адрес этого сервера (через домен/туннель) для отдачи Reels",
     )
 
+    # --- YouTube Data API v3: публикация Shorts (этап 7) ---
+    youtube_client_id: str | None = Field(default=None)
+    youtube_client_secret: SecretStr | None = Field(default=None)
+    youtube_redirect_uri: str = Field(default="http://localhost:8080/youtube/callback")
+    youtube_api_base_url: str = Field(default="https://www.googleapis.com")
+    youtube_oauth_base_url: str = Field(default="https://oauth2.googleapis.com")
+    youtube_privacy_status: str = Field(default="private")
+    youtube_category_id: str = Field(default="22")
+
     # --- OAuth callback и отдача файлов ---
     oauth_callback_host: str = Field(default="127.0.0.1")
     oauth_callback_port: int = Field(default=8080, ge=1, le=65535)
@@ -186,6 +195,7 @@ class Settings(BaseSettings):
         "twitch_client_id",
         "tiktok_client_key",
         "instagram_app_id",
+        "youtube_client_id",
         mode="before",
     )
     @classmethod
@@ -196,6 +206,7 @@ class Settings(BaseSettings):
         "twitch_client_secret",
         "tiktok_client_secret",
         "instagram_app_secret",
+        "youtube_client_secret",
         "token_encryption_key",
         mode="before",
     )
@@ -203,7 +214,13 @@ class Settings(BaseSettings):
     def _clean_optional_secrets(cls, value: object) -> SecretStr | None:
         return _optional_secret(value)
 
-    @field_validator("twitch_api_base_url", "tiktok_api_base_url", "instagram_api_base_url", mode="before")
+    @field_validator(
+        "twitch_api_base_url",
+        "tiktok_api_base_url",
+        "instagram_api_base_url",
+        "youtube_api_base_url",
+        mode="before",
+    )
     @classmethod
     def _clean_api_urls(cls, value: object) -> str:
         cleaned = _clean_url(value)
@@ -215,9 +232,11 @@ class Settings(BaseSettings):
         "tiktok_auth_base_url",
         "instagram_oauth_base_url",
         "instagram_public_media_base_url",
+        "youtube_oauth_base_url",
         "twitch_redirect_uri",
         "tiktok_redirect_uri",
         "instagram_redirect_uri",
+        "youtube_redirect_uri",
         mode="before",
     )
     @classmethod
@@ -230,6 +249,22 @@ class Settings(BaseSettings):
     @classmethod
     def _normalize_privacy(cls, value: str) -> str:
         return str(value).strip().upper()
+
+    @field_validator("youtube_privacy_status")
+    @classmethod
+    def _validate_youtube_privacy(cls, value: str) -> str:
+        privacy = str(value).strip().lower()
+        if privacy not in ("private", "unlisted", "public"):
+            raise ValueError("YOUTUBE_PRIVACY_STATUS должен быть private, unlisted или public")
+        return privacy
+
+    @field_validator("youtube_category_id")
+    @classmethod
+    def _validate_youtube_category(cls, value: str) -> str:
+        raw = str(value).strip()
+        if not raw.isdigit():
+            raise ValueError("YOUTUBE_CATEGORY_ID должен быть числовым ID категории YouTube")
+        return raw
 
     @field_validator("ffmpeg_binary", "ffprobe_binary")
     @classmethod
@@ -282,6 +317,14 @@ class Settings(BaseSettings):
             self.instagram_app_id
             and self.instagram_app_secret
             and self.instagram_redirect_uri
+        )
+
+    @property
+    def youtube_configured(self) -> bool:
+        return bool(
+            self.youtube_client_id
+            and self.youtube_client_secret
+            and self.youtube_redirect_uri
         )
 
     @property
