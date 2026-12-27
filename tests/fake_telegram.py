@@ -1,9 +1,9 @@
-"""Локальный фальшивый Telegram Bot API для интеграционного теста запуска бота.
+"""Локальный фальшивый Telegram Bot API для интеграционных тестов бота.
 
-Сервер реализует только те методы, которые нужны aiogram для long polling
-и ответов на сообщения/кнопки. Он позволяет проверить полный путь «обновление
-Telegram → middleware → обработчик → ответ бота → база данных» без реальной
-сети и без настоящего токена.
+Сервер реализует методы, которые нужны aiogram для long polling и ответов на
+сообщения/кнопки, а также отправку видео, получение файлов и их скачивание.
+Он позволяет проверить полный путь «обновление Telegram → middleware →
+обработчик → ответ бота → база данных» без реальной сети и настоящего токена.
 """
 
 from __future__ import annotations
@@ -25,15 +25,20 @@ class FakeTelegramServer:
         self.updates: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.requests: list[tuple[str, dict[str, Any]]] = []
         self.sent_messages: list[dict[str, Any]] = []
+        self.sent_videos: list[dict[str, Any]] = []
+        self.sent_photos: list[dict[str, Any]] = []
         self.edited_messages: list[dict[str, Any]] = []
         self.callback_answers: list[dict[str, Any]] = []
         self.unknown_methods: list[str] = []
+        self.files: dict[str, bytes] = {}
+        self.file_paths: dict[str, str] = {}
 
         self._next_message_id = 5000
         self._next_update_id = 0
 
         self._app = web.Application()
         self._app.router.add_route("*", "/bot{token}/{method}", self._handle)
+        self._app.router.add_get("/file/bot{token}/{file_path:.*}", self._download_file)
         self._runner: web.AppRunner | None = None
 
         self.base_url = ""
@@ -62,6 +67,13 @@ class FakeTelegramServer:
 
     def methods(self) -> list[str]:
         return [method for method, _ in self.requests]
+
+    def register_file(self, file_id: str, content: bytes, *, file_path: str | None = None) -> str:
+        """Регистрирует файл, который бот сможет получить через getFile и скачать."""
+        path = file_path or f"files/{file_id}"
+        self.files[file_id] = content
+        self.file_paths[file_id] = path
+        return path
 
     def _bot_user(self) -> dict[str, Any]:
         return {
@@ -117,7 +129,39 @@ class FakeTelegramServer:
             "from": self._bot_user(),
             "text": text,
         }
-        if reply_markup is not None:
+        # В модели Message у aiogram reply_markup — только InlineKeyboardMarkup;
+        # reply-клавиатуры Telegram в ответе не отражаются (но сохранены в запросе).
+        if isinstance(reply_markup, dict) and "inline_keyboard" in reply_markup:
+            message["reply_markup"] = reply_markup
+        return message
+
+    def _video_message(
+        self,
+        chat_id: int | str,
+        *,
+        caption: str | None = None,
+        reply_markup: Any = None,
+        file_unique_id: str = "fake-video-unique",
+    ) -> dict[str, Any]:
+        self._next_message_id += 1
+        message: dict[str, Any] = {
+            "message_id": self._next_message_id,
+            "date": int(time.time()),
+            "chat": {"id": int(chat_id), "type": "private"},
+            "from": self._bot_user(),
+            "video": {
+                "file_id": "fake-sent-video",
+                "file_unique_id": file_unique_id,
+                "width": 1080,
+                "height": 1920,
+                "duration": 1,
+                "file_name": "clip.mp4",
+                "mime_type": "video/mp4",
+            },
+        }
+        if caption:
+            message["caption"] = caption
+        if isinstance(reply_markup, dict) and "inline_keyboard" in reply_markup:
             message["reply_markup"] = reply_markup
         return message
 
@@ -151,23 +195,97 @@ class FakeTelegramServer:
             ]
         return self._enqueue({"message": message})
 
-    def push_photo(self, user_id: int) -> int:
-        """Добавляет входящее сообщение с картинкой (без текста)."""
+    def push_photo(
+        self,
+        user_id: int,
+        *,
+        file_id: str = "test-photo-file-id",
+        caption: str | None = None,
+    ) -> int:
+        """Добавляет входящее сообщение с картинкой."""
         self._next_message_id += 1
-        message = {
+        message: dict[str, Any] = {
             "message_id": self._next_message_id,
             "date": int(time.time()),
             "chat": {"id": user_id, "type": "private"},
             "from": self._sender(user_id, "Пользователь", None),
             "photo": [
                 {
-                    "file_id": "test-photo-file-id",
-                    "file_unique_id": "test-photo-unique-id",
+                    "file_id": file_id,
+                    "file_unique_id": f"{file_id}-unique",
                     "width": 1280,
                     "height": 720,
+                    "file_size": len(self.files.get(file_id, b"")),
                 }
             ],
         }
+        if caption:
+            message["caption"] = caption
+        return self._enqueue({"message": message})
+
+    def push_document(
+        self,
+        user_id: int,
+        *,
+        file_id: str,
+        file_name: str,
+        mime_type: str = "application/octet-stream",
+        file_size: int | None = None,
+        caption: str | None = None,
+        first_name: str = "Пользователь",
+    ) -> int:
+        """Добавляет входящее сообщение с документом."""
+        self._next_message_id += 1
+        size = file_size if file_size is not None else len(self.files.get(file_id, b""))
+        message: dict[str, Any] = {
+            "message_id": self._next_message_id,
+            "date": int(time.time()),
+            "chat": {"id": user_id, "type": "private"},
+            "from": self._sender(user_id, first_name, None),
+            "document": {
+                "file_id": file_id,
+                "file_unique_id": f"{file_id}-unique",
+                "file_name": file_name,
+                "mime_type": mime_type,
+                "file_size": size,
+            },
+        }
+        if caption:
+            message["caption"] = caption
+        return self._enqueue({"message": message})
+
+    def push_video(
+        self,
+        user_id: int,
+        *,
+        file_id: str,
+        file_name: str = "video.mp4",
+        mime_type: str = "video/mp4",
+        file_size: int | None = None,
+        caption: str | None = None,
+        first_name: str = "Пользователь",
+    ) -> int:
+        """Добавляет входящее видеосообщение."""
+        self._next_message_id += 1
+        size = file_size if file_size is not None else len(self.files.get(file_id, b""))
+        message: dict[str, Any] = {
+            "message_id": self._next_message_id,
+            "date": int(time.time()),
+            "chat": {"id": user_id, "type": "private"},
+            "from": self._sender(user_id, first_name, None),
+            "video": {
+                "file_id": file_id,
+                "file_unique_id": f"{file_id}-unique",
+                "width": 1280,
+                "height": 720,
+                "duration": 5,
+                "file_name": file_name,
+                "mime_type": mime_type,
+                "file_size": size,
+            },
+        }
+        if caption:
+            message["caption"] = caption
         return self._enqueue({"message": message})
 
     def push_callback(
@@ -204,11 +322,15 @@ class FakeTelegramServer:
     @staticmethod
     def _normalize_form(post: Any) -> dict[str, Any]:
         """Приводит поля multipart-формы к тем же типам, что и в JSON-запросе."""
-        data: dict[str, Any] = {
-            key: value for key, value in post.items() if isinstance(value, str)
-        }
+        data: dict[str, Any] = {}
+        for key, value in post.items():
+            if isinstance(value, str):
+                data[key] = value
+            else:
+                # Файл (aiogram.types.InputFile / FileField): помечаем факт загрузки
+                data[key] = f"<upload:{getattr(value, 'filename', 'file')}>"
         for key in ("chat_id", "message_id", "update_id", "offset", "limit", "timeout"):
-            if key in data:
+            if key in data and isinstance(data[key], str):
                 try:
                     data[key] = int(data[key])
                 except (TypeError, ValueError):
@@ -233,6 +355,20 @@ class FakeTelegramServer:
             # Небольшая пауза, чтобы long polling не крутился вхолостую
             await asyncio.sleep(0.02)
         return updates
+
+    async def _download_file(self, request: web.Request) -> web.Response:
+        token = request.match_info["token"]
+        if token != self.token:
+            return web.json_response(
+                {"ok": False, "error_code": 401, "description": "Unauthorized"}, status=401
+            )
+        file_path = request.match_info["file_path"]
+        for file_id, path in self.file_paths.items():
+            if path == file_path:
+                return web.Response(body=self.files[file_id], content_type="application/octet-stream")
+        return web.json_response(
+            {"ok": False, "error_code": 404, "description": "File not found"}, status=404
+        )
 
     async def _handle(self, request: web.Request) -> web.Response:
         token = request.match_info["token"]
@@ -282,9 +418,61 @@ class FakeTelegramServer:
                 message_id=data.get("message_id"),
             )
             return web.json_response({"ok": True, "result": message})
+        if method == "sendVideo":
+            self.sent_videos.append(data)
+            message = self._video_message(
+                chat_id=data.get("chat_id", 0),
+                caption=data.get("caption"),
+                reply_markup=data.get("reply_markup"),
+            )
+            return web.json_response({"ok": True, "result": message})
+        if method == "sendPhoto":
+            self.sent_photos.append(data)
+            self._next_message_id += 1
+            message = {
+                "message_id": self._next_message_id,
+                "date": int(time.time()),
+                "chat": {"id": int(data.get("chat_id", 0)), "type": "private"},
+                "from": self._bot_user(),
+                "photo": [
+                    {
+                        "file_id": "fake-sent-photo",
+                        "file_unique_id": "fake-sent-photo-unique",
+                        "width": 100,
+                        "height": 100,
+                    }
+                ],
+            }
+            if data.get("caption"):
+                message["caption"] = data["caption"]
+            return web.json_response({"ok": True, "result": message})
         if method == "answerCallbackQuery":
             self.callback_answers.append(data)
             return web.json_response({"ok": True, "result": True})
+        if method == "getFile":
+            file_id = str(data.get("file_id") or "")
+            if file_id not in self.files:
+                return web.json_response(
+                    {"ok": False, "error_code": 400, "description": "Bad Request: invalid file_id"},
+                    status=400,
+                )
+            result = {
+                "file_id": file_id,
+                "file_unique_id": f"{file_id}-unique",
+                "file_size": len(self.files[file_id]),
+                "file_path": self.file_paths[file_id],
+            }
+            return web.json_response({"ok": True, "result": result})
+        if method == "editMessageCaption":
+            self.edited_messages.append(data)
+            message = self._video_message(
+                chat_id=data.get("chat_id", 0),
+                caption=data.get("caption"),
+                reply_markup=data.get("reply_markup"),
+                file_unique_id="edited-caption",
+            )
+            message["message_id"] = data.get("message_id", message["message_id"])
+            return web.json_response({"ok": True, "result": message})
 
         self.unknown_methods.append(method)
         return web.json_response(

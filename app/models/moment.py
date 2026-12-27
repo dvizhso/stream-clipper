@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    JSON,
     CheckConstraint,
     DateTime,
     Float,
@@ -47,6 +48,10 @@ class Moment(Base):
     score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     explanation: Mapped[str | None] = mapped_column(Text)
     transcript: Mapped[str | None] = mapped_column(Text)
+    # Детализация оценки по пяти сигналам (0–20 каждый) и признаки
+    score_details: Mapped[dict | None] = mapped_column(JSON)
+    # Тайминговая расшифровка речи (сегменты и слова) для субтитров
+    transcript_segments: Mapped[list | None] = mapped_column(JSON)
     language: Mapped[str | None] = mapped_column(String(8))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow

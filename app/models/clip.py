@@ -46,6 +46,9 @@ class Clip(TimestampMixin, Base):
     file_path: Mapped[str | None] = mapped_column(Text)
     thumbnail_path: Mapped[str | None] = mapped_column(Text)
     duration: Mapped[float | None] = mapped_column(Float)
+    # Границы фрагмента в исходном видео (в секундах); меняются при ручной обрезке
+    source_start: Mapped[float | None] = mapped_column(Float)
+    source_end: Mapped[float | None] = mapped_column(Float)
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default=StreamStatus.DISCOVERED.value
     )
@@ -101,6 +104,7 @@ class ClipSettings(TimestampMixin, Base):
     )
     banner_duration: Mapped[float | None] = mapped_column(Float)
     banner_start_seconds: Mapped[float | None] = mapped_column(Float)
+    banner_placement: Mapped[str] = mapped_column(String(16), nullable=False, default="top_right")
 
     clip: Mapped["Clip"] = relationship(back_populates="settings")
     banner: Mapped["Banner | None"] = relationship()

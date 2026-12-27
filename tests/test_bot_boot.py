@@ -175,7 +175,8 @@ def test_bot_boot_and_owner_control_flow(tmp_path):
             # 11. Вложение без текста и неизвестная команда получают понятные ответы
             server.push_photo(OWNER_ID)
             await _wait_for(lambda: len(server.sent_messages) >= 8, description="ответ на файл")
-            assert "Приём файлов пока не настроен" in server.sent_messages[7]["text"]
+            assert "откройте «📡 Мои стримеры»" in server.sent_messages[7]["text"]
+            assert "Баннеры" in server.sent_messages[7]["text"]
 
             server.push_message(OWNER_ID, "/unknown")
             await _wait_for(lambda: len(server.sent_messages) >= 9, description="ответ на неизвестную команду")

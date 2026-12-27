@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
+from aiogram.fsm.storage.memory import MemoryStorage
 
-from app.bot.handlers import actions, common, fallback, sections
+from app.bot.handlers import actions, banners, common, fallback, publishing, review, sections, streamers, upload
 from app.bot.handlers import settings as settings_handlers
 from app.bot.middlewares import OwnerOnlyMiddleware
 from app.context import AppContext
@@ -35,19 +36,48 @@ def create_bot(settings: Settings) -> Bot:
 def build_dispatcher(ctx: AppContext) -> Dispatcher:
     """Регистрирует middleware доступа и все обработчики.
 
-    Порядок важен: обработчики разделов и команд идут раньше fallback-роутера,
-    который отвечает на всё остальное.
+    Порядок важен:
+    1. команды и кнопки главного меню (всегда сбрасывают незавершённый ввод);
+    2. inline-действия разделов;
+    3. пошаговые сценарии (FSM): стримеры, загрузка видео, баннеры, нарезки, публикации;
+    4. fallback-роутер (неизвестные команды и сообщения), который отвечает на всё остальное.
     """
-    dp = Dispatcher()
+    dp = Dispatcher(storage=MemoryStorage())
     dp["app"] = ctx
 
     owner_guard = OwnerOnlyMiddleware(ctx.settings.owner_telegram_id)
     dp.message.outer_middleware.register(owner_guard)
     dp.callback_query.outer_middleware.register(owner_guard)
 
-    dp.include_router(common.router)
-    dp.include_router(sections.router)
-    dp.include_router(actions.router)
-    dp.include_router(settings_handlers.router)
-    dp.include_router(fallback.router)
+    for router in (
+        common.router,
+        sections.router,
+        actions.router,
+        settings_handlers.router,
+        streamers.router,
+        upload.router,
+        banners.router,
+        review.router,
+        publishing.router,
+        fallback.router,
+    ):
+        _attach_router(dp, router)
     return dp
+
+
+def _attach_router(dp: Dispatcher, router: Router) -> None:
+    """Подключает модульный роутер к диспетчеру, отвязывая его от прежнего.
+
+    Роутеры обработчиков создаются на уровне модулей (декораторы выполняются при
+    импорте), а aiogram разрешает роутеру иметь только одного родителя. При
+    обычном запуске диспетчер один, но тесты и повторная сборка создают новый
+    Dispatcher в том же процессе — поэтому сначала отвязываем роутер от старого.
+    """
+    previous = router.parent_router
+    if previous is not None:
+        if router in previous.sub_routers:
+            previous.sub_routers.remove(router)
+        # Публичного метода отвязки в aiogram нет; setter parent_router
+        # запрещает повторное подключение, поэтому сбрасываем ссылку напрямую.
+        router._parent_router = None
+    dp.include_router(router)

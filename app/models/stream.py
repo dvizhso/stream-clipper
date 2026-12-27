@@ -67,6 +67,8 @@ class Stream(TimestampMixin, Base):
     source_type: Mapped[str] = mapped_column(String(16), nullable=False, default="vod")
     title: Mapped[str | None] = mapped_column(String(255))
     source_url: Mapped[str | None] = mapped_column(Text)
+    # Путь к локальному файлу относительно storage_dir (для загрузок и разрешённых источников)
+    source_path: Mapped[str | None] = mapped_column(Text)
 
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

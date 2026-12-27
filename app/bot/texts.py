@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from html import escape
 from typing import Any, Mapping
 
+from app.services.clip_service import ClipDetail, PublicationShort
 from app.services.content_service import (
     BannerView,
     MetadataView,
@@ -18,6 +19,7 @@ from app.services.content_service import (
     SocialAccountView,
     StreamerView,
 )
+from app.services.publication_service import ApprovedClipPublicationView
 from app.services.stats_service import StatsSummary
 
 ACCESS_DENIED_MESSAGE = "⛔ Доступ запрещён. Этот бот доступен только владельцу."
@@ -25,7 +27,12 @@ ACCESS_DENIED_CALLBACK = "⛔ Доступ запрещён."
 
 STREAM_STATUS_LABELS: dict[str, str] = {
     "discovered": "обнаружен",
+    "awaiting_source": "ожидает источник",
+    "pending_analysis": "ожидает анализа",
     "analyzing": "анализируется",
+    "analyzed": "проанализирован",
+    "pending_render": "ожидает сборки",
+    "rendering": "сборка видео",
     "processing": "обрабатывается",
     "ready_for_review": "готов к проверке",
     "awaiting_approval": "ждёт одобрения",
@@ -120,6 +127,22 @@ CROP_TEMPLATE_SHORT: dict[str, str] = {
     "blurred_background": "размытый фон",
 }
 
+BANNER_PLACEMENT_LABELS: dict[str, str] = {
+    "top_left": "сверху слева",
+    "top_right": "сверху справа",
+    "center": "по центру",
+    "bottom_left": "снизу слева",
+    "bottom_right": "снизу справа",
+    "fullscreen": "на весь экран",
+}
+
+BANNER_TYPE_LABELS: dict[str, str] = {
+    "gif": "GIF-анимация",
+    "png": "PNG-картинка",
+    "jpg": "JPG-картинка",
+    "mp4": "MP4-видео",
+}
+
 
 # ---------------------------------------------------------------------------
 # Вспомогательные функции форматирования
@@ -192,24 +215,40 @@ def welcome_text(is_running: bool = True) -> str:
 def help_text() -> str:
     return (
         "ℹ️ <b>Помощь</b>\n\n"
-        "<b>Команды</b>\n"
-        "/start — открыть главное меню и запустить систему\n"
-        "/stop — остановить обработку новых задач\n"
+        "<b>Основные команды</b>\n"
+        "/start — открыть главное меню и запустить обработку\n"
+        "/stop — поставить обработку новых задач на паузу\n"
         "/status — показать состояние системы\n"
         "/settings — открыть настройки\n"
         "/help — эта справка\n\n"
-        "<b>Разделы меню</b>\n"
-        "• 🎬 Новые нарезки — ролики, которые ждут проверки\n"
-        "• 📡 Мои стримеры — каналы на отслеживании\n"
-        "• ⚙️ Настройки — интервал проверки, лимиты, субтитры и оформление\n"
-        "• 🖼 Баннеры — библиотека баннеров\n"
-        "• 📝 Описания и хэштеги — тексты для роликов\n"
-        "• 📤 Публикации — подключённые аккаунты и результаты публикаций\n"
-        "• 📊 Статистика — реальные показатели работы\n"
-        "• ⏸ Управление системой — пауза и возобновление\n\n"
-        "Сейчас работает этап 1: бот, меню, доступ владельца, база данных и "
-        "управление системой. Остальные возможности подключаются по этапам — "
-        "следите за подсказками в разделах."
+        "<b>Стримеры и видео</b>\n"
+        "/addstreamer — добавить канал Twitch\n"
+        "/streamers — список стримеров и статус прав\n"
+        "/removestreamer — открыть список для удаления стримера\n"
+        "/banners — библиотека баннеров\n"
+        "/addbanner — загрузить новый баннер\n"
+        "/removebanner — открыть список для удаления баннера\n\n"
+        "<b>Как это работает</b>\n"
+        "1. Добавьте стримера и подтвердите права на обработку и распространение его контента "
+        "(источник права, монтаж, распространение). Без этого видео не принимаются.\n"
+        "2. Загрузите разрешённое видео: «📡 Мои стримеры» → карточка стримера → "
+        "«📤 Загрузить видео». Можно отправить видео/документ, ссылку http(s) или положить "
+        "файл в папку storage/incoming с именем «стример__Название.mp4».\n"
+        "3. Система сама найдёт яркие моменты, соберёт вертикальные ролики 1080×1920 "
+        "(MP4 H.264/AAC), добавит субтитры и баннер.\n"
+        "4. В разделе «🎬 Новые нарезки» посмотрите ролик, при необходимости измените границы, "
+        "кадрирование, субтитры, баннер, описание и хэштеги и одобрите его.\n"
+        "5. Публикация выполняется только после отдельного подтверждения кнопкой "
+        "«✅ Подтвердить публикацию» в разделе «📤 Публикации». Отчёт появится только после "
+        "подтверждения от API TikTok или Instagram.\n\n"
+        "<b>Ограничения платформ</b>\n"
+        "• Официальный Twitch API не выдаёт файлы видео — он используется для мониторинга "
+        "новых клипов и записей, а файл вы загружаете сами как владелец прав.\n"
+        "• TikTok и Instagram публикуют только через официальные API после подключения "
+        "аккаунтов и одобрения приложения платформой. Для Instagram нужен публичный "
+        "HTTPS-адрес сервера (INSTAGRAM_PUBLIC_MEDIA_BASE_URL).\n"
+        "• Субтитры создаются локально, если установлен необязательный faster-whisper; "
+        "без него анализ работает по звуку, а ролики собираются без субтитров."
     )
 
 
@@ -225,7 +264,8 @@ def stop_text() -> str:
 def unknown_command_text() -> str:
     return (
         "Команда пока недоступна. Доступные команды: "
-        "/start, /stop, /status, /settings, /help."
+        "/start, /stop, /status, /settings, /help, /addstreamer, /streamers, "
+        "/removestreamer, /banners, /addbanner, /removebanner."
     )
 
 
@@ -235,9 +275,11 @@ def fallback_text() -> str:
 
 def non_text_text() -> str:
     return (
-        "📎 Приём файлов пока не настроен. Загрузка баннеров (GIF, картинки, "
-        "короткие видео) через Telegram появится на этапе 4.\n"
-        "А пока пользуйтесь кнопками меню и командами — /help."
+        "📎 Чтобы загрузить видео, откройте «📡 Мои стримеры» → выберите стримера → "
+        "«📤 Загрузить видео». Баннеры (GIF, PNG, JPG, MP4) загружаются в разделе "
+        "«🖼 Баннеры» → «➕ Добавить баннер».\n"
+        "Если вы уже вводите название или текст, сначала завершите ввод или нажмите кнопку "
+        "меню, чтобы отменить его."
     )
 
 
@@ -330,7 +372,8 @@ def settings_text(values: Mapping[str, Any], default_banner_name: str | None) ->
         f"📤 Публикация в TikTok: {_on_off(values['tiktok_publishing_enabled'])}\n"
         f"📤 Публикация в Instagram: {_on_off(values['instagram_publishing_enabled'])}\n\n"
         "<i>Нажмите на кнопку ниже, чтобы изменить значение. Публикация станет "
-        "доступна после подключения аккаунтов (этап 6).</i>"
+        "доступна после подключения аккаунтов в разделе «📤 Публикации» и явного "
+        "подтверждения по каждой нарезке.</i>"
     )
 
 
@@ -391,7 +434,8 @@ def clips_text(clips: list[PendingClipView], total_pending: int) -> str:
     lines.append("")
     lines.append(f"Всего ждут проверки: {total_pending}")
     lines.append(
-        "<i>Карточки с кнопками одобрения и редактирования появятся на этапе 5.</i>"
+        "<i>Нажмите на нарезку, чтобы посмотреть видео, отредактировать оформление, "
+        "одобрить или отклонить её.</i>"
     )
     return "\n".join(lines)
 
@@ -401,8 +445,9 @@ def streamers_text(streamers: list[StreamerView]) -> str:
         return (
             "📡 <b>Мои стримеры</b>\n\n"
             "Пока ни один стример не добавлен.\n\n"
-            "Добавление каналов Twitch и проверка прав на использование контента "
-            "появятся на этапе 2."
+            "Нажмите «➕ Добавить стримера» или отправьте /addstreamer. После добавления "
+            "обязательно подтвердите права на обработку и распространение контента — "
+            "без этого видео стримера не принимаются."
         )
 
     lines = ["📡 <b>Мои стримеры</b>", ""]
@@ -418,7 +463,8 @@ def streamers_text(streamers: list[StreamerView]) -> str:
         )
     lines.append("")
     lines.append(
-        "<i>Добавление, пауза и удаление стримеров появятся на этапе 2.</i>"
+        "<i>Нажмите на стримера, чтобы открыть карточку: права, загрузка видео, "
+        "пауза и удаление.</i>"
     )
     return "\n".join(lines)
 
@@ -428,8 +474,8 @@ def banners_text(banners: list[BannerView]) -> str:
         return (
             "🖼 <b>Баннеры</b>\n\n"
             "Библиотека баннеров пуста.\n\n"
-            "Загрузка GIF, картинок и коротких видео прямо в Telegram появится "
-            "на этапе 4."
+            "Нажмите «➕ Добавить баннер» или отправьте /addbanner. Поддерживаются "
+            "GIF, PNG, JPG и короткие MP4-видео."
         )
 
     lines = ["🖼 <b>Баннеры</b>", ""]
@@ -437,13 +483,16 @@ def banners_text(banners: list[BannerView]) -> str:
         flags = ["вкл" if banner.enabled else "выкл"]
         if banner.default_enabled:
             flags.append("по умолчанию")
+        placement = BANNER_PLACEMENT_LABELS.get(banner.placement, banner.placement)
         lines.append(
             f"{index}. <b>{escape(banner.name)}</b> · {escape(banner.type.upper())} · "
             + " · ".join(flags)
+            + f" · {escape(placement)}"
         )
     lines.append("")
     lines.append(
-        "<i>Добавление, переименование и удаление баннеров появятся на этапе 4.</i>"
+        "<i>Нажмите на баннер, чтобы изменить размещение, включить/отключить, "
+        "назначить баннером по умолчанию или удалить.</i>"
     )
     return "\n".join(lines)
 
@@ -451,8 +500,10 @@ def banners_text(banners: list[BannerView]) -> str:
 def metadata_text(items: list[MetadataView]) -> str:
     intro = (
         "📝 <b>Описания и хэштеги</b>\n\n"
-        "Описания и хэштеги формируются для каждой нарезки. Готовые варианты и "
-        "кнопки редактирования появятся в карточке нарезки на этапе 5."
+        "Описания и хэштеги формируются для каждой нарезки автоматически по шаблонам "
+        "(English/Deutsch) и категории момента. Изменить описание, выбрать другой вариант, "
+        "перегенерировать текст или задать свои хэштеги можно в карточке нарезки: "
+        "«🎬 Новые нарезки» → нарезка → «📝 Описание и хэштеги»."
     )
     if not items:
         return intro + "\n\nПока готовых описаний нет."
@@ -488,8 +539,9 @@ def publications_text(
 
     lines.append("")
     lines.append(
-        "<i>Подключение аккаунтов и публикация появятся на этапе 6. Ролик "
-        "публикуется только после вашей явной команды «Подтвердить публикацию».</i>"
+        "<i>Подключение аккаунтов — кнопками ниже (официальная авторизация платформы). "
+        "Нарезка публикуется только после отдельного подтверждения кнопкой "
+        "«✅ Подтвердить публикацию».</i>"
     )
 
     if publications:
@@ -503,3 +555,533 @@ def publications_text(
                 line += f": {escape(_shorten(item.error_message, 80))}"
             lines.append(line)
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Стримеры: добавление, карточка, права, загрузка видео
+# ---------------------------------------------------------------------------
+
+
+def streamer_add_prompt(twitch_configured: bool) -> str:
+    text = (
+        "➕ <b>Добавление стримера</b>\n\n"
+        "Отправьте имя канала Twitch, например: <code>streamer_name</code>\n"
+        "Можно вставить ссылку вида https://www.twitch.tv/streamer_name.\n\n"
+    )
+    if twitch_configured:
+        text += (
+            "Канал будет проверен через официальный Twitch API. После добавления нужно "
+            "заполнить и подтвердить права на использование контента."
+        )
+    else:
+        text += (
+            "⚠️ Twitch API пока не настроен (нет TWITCH_CLIENT_ID / TWITCH_CLIENT_SECRET), "
+            "поэтому канал будет добавлен без проверки и автоматический мониторинг работать "
+            "не будет. Загружать свои разрешённые видео можно вручную. Для отмены нажмите "
+            "кнопку ниже."
+        )
+    return text
+
+
+def streamer_card_text(streamer: StreamerView, twitch_configured: bool) -> str:
+    tracking = "включено" if streamer.tracking_enabled else "выключено (на паузе)"
+    permission = PERMISSION_STATUS_LABELS.get(streamer.permission_status, streamer.permission_status)
+    editing = "да" if streamer.editing_allowed else "нет"
+    redistribution = "да" if streamer.redistribution_allowed else "нет"
+    twitch = escape(streamer.twitch_id) if streamer.twitch_id else "не определён"
+    source = escape(streamer.permission_source) if streamer.permission_source else "не указан"
+    notes = escape(streamer.permission_notes) if streamer.permission_notes else "нет"
+    verified = format_dt(streamer.permission_verified_at) if streamer.permission_verified_at else "—"
+    twitch_note = (
+        "Twitch API настроен: мониторинг новых клипов и записей работает по расписанию."
+        if twitch_configured
+        else "Twitch API не настроен: автоматический мониторинг канала недоступен, но загрузка "
+        "разрешённых видео вручную работает."
+    )
+    lines = [
+        f"📡 <b>Стример {escape(streamer.username)}</b>",
+        "",
+        f"Канал: {escape(streamer.channel_url)}",
+        f"Twitch ID: {twitch}",
+        f"Отслеживание: {tracking}",
+        "",
+        "<b>Права на контент</b>",
+        f"Статус: <b>{escape(permission)}</b>",
+        f"Источник права: {source}",
+        f"Монтаж (обработка) разрешён: {editing}",
+        f"Распространение (публикация) разрешено: {redistribution}",
+        f"Подтверждено: {verified}",
+        f"Заметки: {notes}",
+        "",
+        "<i>Обработка видео разрешена только при статусе «подтверждено», заполненном "
+        "источнике права и обоих разрешениях (монтаж и распространение).</i>",
+        "",
+        twitch_note,
+    ]
+    return "\n".join(lines)
+
+
+def streamer_source_prompt(username: str) -> str:
+    return (
+        f"✏️ <b>Источник права — {escape(username)}</b>\n\n"
+        "Опишите, кто и чем подтвердил разрешение на использование контента: например, "
+        "«письменное разрешение автора в Telegram @name от 27.12.2026» или «договор №1». "
+        "Максимум 255 символов.\n\n"
+        "После изменения источника статус прав нужно подтвердить заново."
+    )
+
+
+def streamer_notes_prompt(username: str) -> str:
+    return (
+        f"📝 <b>Заметки — {escape(username)}</b>\n\n"
+        "Отправьте заметку об условиях разрешения (срок, площадки, ограничения). "
+        "Максимум 2000 символов."
+    )
+
+
+def streamer_upload_prompt(streamer_name: str, incoming_dir: str) -> str:
+    return (
+        f"📤 <b>Загрузка видео — {escape(streamer_name)}</b>\n\n"
+        "Отправьте одно видео:\n"
+        "• как видео или файл (MP4, MOV, MKV, WEBM, M4V, AVI и др.);\n"
+        "• или публичную http(s)-ссылку на файл.\n\n"
+        "Подпись к видео (caption) станет названием потока. Если отправить файл документом, "
+        "он не будет сжат Telegram.\n\n"
+        "⚠️ Ограничения Telegram: через Bot API обычно можно скачать файл до 20 МБ "
+        "(до 2 ГБ — при собственном Bot API-сервере). Большие записи положите в папку "
+        f"<code>{escape(incoming_dir)}</code> с именем <code>{escape(streamer_name)}__Название.mp4</code> "
+        "— система подхватит их автоматически.\n\n"
+        "После загрузки видео будет поставлено в очередь: анализ → сборка → проверка."
+    )
+
+
+def streamer_delete_confirm_text(streamer: StreamerView) -> str:
+    return (
+        f"🗑 <b>Удалить стримера {escape(streamer.username)}?</b>\n\n"
+        "Вместе со стримером из базы будут удалены все его потоки, моменты, нарезки и "
+        "записи о публикациях, а также файлы источников и готовых нарезок в storage. "
+        "Библиотека баннеров и подключённые аккаунты сохранятся.\n\n"
+        "Если по стримеру прямо сейчас идёт анализ, сборка или публикация, удаление "
+        "будет отклонено. Это действие нельзя отменить."
+    )
+
+
+def twitch_poll_summary(
+    *, new_items: int, checked: int, titles: list[str], errors: list[str], awaiting: int = 0
+) -> str:
+    lines = ["🔄 <b>Проверка Twitch завершена</b>", ""]
+    lines.append(f"Проверено каналов: {checked}")
+    lines.append(f"Новых материалов: {new_items}")
+    if titles:
+        lines.append("")
+        for title in titles[:10]:
+            lines.append(f"• {escape(title)}")
+        if len(titles) > 10:
+            lines.append(f"… и ещё {len(titles) - 10}")
+    if new_items or awaiting:
+        lines.append("")
+        lines.append(
+            "Официальный Twitch API не выдаёт файлы видео, поэтому новые материалы "
+            "сохранены со статусом «ожидает источник». Загрузите разрешённое видео в "
+            "карточке стримера или положите файл в storage/incoming с именем "
+            "«стример__Название.mp4»."
+        )
+    if errors:
+        lines.append("")
+        lines.append("<b>Предупреждения</b>")
+        for error in errors[:5]:
+            lines.append(f"• {escape(error)}")
+    if not new_items and not errors:
+        lines.append("")
+        lines.append("Новых клипов и записей не найдено.")
+    return "\n".join(lines)
+
+
+def video_accepted_text(streamer_name: str, stream_id: int, title: str) -> str:
+    return (
+        "✅ <b>Видео принято</b>\n\n"
+        f"Стример: {escape(streamer_name)}\n"
+        f"Название: {escape(title)}\n"
+        f"Поток #{stream_id} поставлен в очередь на анализ.\n\n"
+        "Когда появятся готовые нарезки, бот пришлёт уведомление, а также они будут "
+        "доступны в разделе «🎬 Новые нарезки»."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Баннеры
+# ---------------------------------------------------------------------------
+
+
+def banner_add_prompt() -> str:
+    return (
+        "➕ <b>Добавление баннера</b>\n\n"
+        "Отправьте файл баннера:\n"
+        "• GIF-анимацию (как GIF или файлом);\n"
+        "• PNG или JPG (чтобы PNG не сжимался, отправьте его файлом/документом);\n"
+        "• короткое MP4-видео.\n\n"
+        "Максимум 50 МБ. Формат проверяется по содержимому файла. После загрузки нужно "
+        "будет ввести название."
+    )
+
+
+def banner_name_prompt(detected_type: str) -> str:
+    label = BANNER_TYPE_LABELS.get(detected_type, detected_type.upper())
+    return (
+        "🏷 <b>Название баннера</b>\n\n"
+        f"Файл принят: {escape(label)}. Введите название баннера (до 100 символов), "
+        "например: «Подписка на канал»."
+    )
+
+
+def banner_card_text(banner: BannerView) -> str:
+    placement = BANNER_PLACEMENT_LABELS.get(banner.placement, banner.placement)
+    size = "—"
+    if banner.file_size_bytes:
+        size = f"{banner.file_size_bytes / 1024:.0f} КБ"
+        if banner.file_size_bytes >= 1024 * 1024:
+            size = f"{banner.file_size_bytes / (1024 * 1024):.1f} МБ"
+    lines = [
+        f"🖼 <b>Баннер «{escape(banner.name)}»</b>",
+        "",
+        f"Формат: {escape(BANNER_TYPE_LABELS.get(banner.type, banner.type.upper()))}",
+        f"Размер файла: {size}",
+        f"Размещение: {escape(placement)}",
+        f"Состояние: {'включён' if banner.enabled else 'отключён'}",
+        f"По умолчанию: {'да' if banner.default_enabled else 'нет'}",
+        "",
+        "<i>Баннер по умолчанию автоматически назначается новым нарезкам. Для конкретной "
+        "нарезки баннер и размещение можно изменить в её карточке до одобрения. "
+        "Отключённый баннер не используется при сборке.</i>",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Карточка нарезки
+# ---------------------------------------------------------------------------
+
+
+def clip_video_caption(detail: ClipDetail) -> str:
+    category = CATEGORY_LABELS.get(detail.category or "", detail.category or "")
+    parts = [f"🎬 Нарезка #{detail.id} · {escape(detail.streamer_name)}"]
+    score_line = f"Оценка: {detail.score}/100"
+    if category:
+        score_line += f" · {escape(category)}"
+    parts.append(score_line)
+    if detail.duration:
+        parts.append(f"Длительность: {format_duration(detail.duration)}")
+    return "\n".join(parts)
+
+
+def _clip_status_hint(status: str) -> str:
+    if status == "ready_for_review":
+        return (
+            "Проверьте видео. Можно изменить границы фрагмента, кадрирование, субтитры, "
+            "баннер, описание и хэштеги, затем одобрить или отклонить нарезку."
+        )
+    if status == "awaiting_approval":
+        return "Нарезка ожидает вашего решения: одобрите или отклоните её."
+    if status == "pending_render":
+        return (
+            "⏳ Сборка видео запланирована или уже идёт. После завершения бот пришлёт "
+            "уведомление, а карточка обновится по кнопке «🔄 Обновить»."
+        )
+    if status == "rendering":
+        return "⏳ Видео собирается. Дождитесь уведомления о готовности."
+    if status == "failed":
+        return (
+            "⚠️ Сборка видео не удалась. Исправьте причину (например, установите FFmpeg или "
+            "загрузите источник заново) и нажмите «🔁 Повторить сборку»."
+        )
+    if status == "approved":
+        return (
+            "✅ Нарезка одобрена. Теперь её можно опубликовать (потребуется отдельное "
+            "подтверждение) или сохранить без публикации."
+        )
+    if status == "saved_without_publishing":
+        return "💾 Нарезка сохранена без публикации. При желании её можно опубликовать позже."
+    if status == "ready_to_publish":
+        return "⏳ Публикация подтверждена и ожидает выполнения."
+    if status == "publishing":
+        return "⏳ Идёт публикация. Итог появится только после подтверждения платформой."
+    if status == "publishing_failed":
+        return (
+            "⚠️ Публикация не удалась. Причина и кнопка повторного подтверждения — "
+            "в разделе «📤 Публикации»."
+        )
+    if status == "published":
+        return "✅ Публикация подтверждена платформой."
+    if status == "rejected":
+        return "❌ Нарезка отклонена и не будет опубликована."
+    return ""
+
+
+def clip_card_text(detail: ClipDetail, publications: list[PublicationShort] | None = None) -> str:
+    category = CATEGORY_LABELS.get(detail.category or "", detail.category or "не определена")
+    status_label = STREAM_STATUS_LABELS.get(detail.status, detail.status)
+    lines = [
+        f"🎬 <b>Нарезка #{detail.id}</b>",
+        f"Стример: {escape(detail.streamer_name)}",
+        f"Статус: <b>{escape(status_label)}</b>",
+        f"Оценка: <b>{detail.score}/100</b> · {escape(category)}",
+    ]
+    if detail.duration:
+        lines.append(f"Длительность: {format_duration(detail.duration)}")
+    if detail.source_start is not None and detail.source_end is not None:
+        lines.append(
+            f"Фрагмент источника: {detail.source_start:.1f}–{detail.source_end:.1f} сек"
+        )
+    if detail.error_message:
+        lines.append(f"⚠️ Ошибка: {escape(_shorten(detail.error_message, 400))}")
+
+    components = (detail.score_details or {}).get("components") if detail.score_details else None
+    if isinstance(components, dict) and components:
+        parts = []
+        for key, label in (
+            ("emotion", "эмоции"),
+            ("unexpectedness", "неожиданность"),
+            ("context", "контекст"),
+            ("narrative", "сюжет"),
+            ("short_form", "формат"),
+        ):
+            if key in components:
+                parts.append(f"{label} {components[key]}/20")
+        if parts:
+            lines.append("Сигналы: " + " · ".join(escape(part) for part in parts))
+
+    hint = _clip_status_hint(detail.status)
+    if hint:
+        lines.extend(["", hint])
+
+    if detail.explanation:
+        lines.extend(["", "<b>Почему выбран момент</b>", escape(detail.explanation)])
+
+    lines.extend(["", "<b>Оформление</b>"])
+    crop = CROP_TEMPLATE_NAMES.get(detail.crop_template, detail.crop_template)
+    lines.append(f"Кадрирование: {escape(crop)}")
+    style = SUBTITLE_STYLE_NAMES.get(detail.subtitle_style, detail.subtitle_style)
+    subtitles = "вкл" if detail.subtitles_enabled else "выкл"
+    if detail.subtitles_enabled and not detail.has_transcript_segments:
+        subtitles += " (распознанной речи нет — субтитры не добавляются)"
+    lines.append(f"Субтитры: {subtitles}, стиль «{escape(style)}»")
+    if detail.banner_id and detail.banner_name:
+        placement = BANNER_PLACEMENT_LABELS.get(detail.banner_placement, detail.banner_placement)
+        lines.append(
+            f"Баннер: {escape(detail.banner_name)} ({escape(placement)}, "
+            f"{detail.banner_start_seconds or 0:.1f}–"
+            f"{(detail.banner_start_seconds or 0) + (detail.banner_duration or 3.0):.1f} сек)"
+        )
+    else:
+        lines.append("Баннер: без баннера")
+
+    lines.extend(["", "<b>Описание</b>"])
+    if detail.description:
+        lines.append(escape(detail.description))
+    else:
+        lines.append("<i>описание не задано</i>")
+    if detail.hashtags:
+        lines.append(escape(_hashtags_line(detail.hashtags)))
+    else:
+        lines.append("<i>хэштеги не заданы</i>")
+    if detail.alternative_descriptions:
+        lines.append(f"<i>Других вариантов описания: {len(detail.alternative_descriptions)}</i>")
+
+    if publications:
+        lines.extend(["", "<b>Публикации</b>"])
+        for item in publications:
+            label = PLATFORM_LABELS.get(item.platform, item.platform)
+            pub_status = PUBLICATION_STATUS_LABELS.get(item.status, item.status)
+            line = f"• {label}: {pub_status}"
+            if item.external_url:
+                line += f" — {escape(item.external_url)}"
+            if item.status == "failed" and item.error_message:
+                line += f" ({escape(_shorten(item.error_message, 200))})"
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def clip_reject_confirm_text(detail: ClipDetail) -> str:
+    return (
+        f"❌ <b>Отклонить нарезку #{detail.id}?</b>\n\n"
+        "Нарезка не будет опубликована, а её видеофайл останется в storage/clips. "
+        "Отменить отклонение нельзя."
+    )
+
+
+def clip_metadata_text(detail: ClipDetail) -> str:
+    language = detail.metadata_language or "не указан"
+    description = escape(detail.description) if detail.description else "<i>не задано</i>"
+    tags = escape(_hashtags_line(detail.hashtags)) if detail.hashtags else "<i>не заданы</i>"
+    lines = [
+        f"📝 <b>Описание и хэштеги — нарезка #{detail.id}</b>",
+        "",
+        f"Язык: {escape(language)}",
+        f"Вариантов описания в запасе: {len(detail.alternative_descriptions)}",
+        "",
+        "<b>Описание</b>",
+        description,
+        "",
+        "<b>Хэштеги</b>",
+        tags,
+        "",
+        "<i>Описание и хэштеги попадут в подпись при публикации. Для TikTok подпись "
+        "ограничивается 150 символами (описание сокращается, хэштеги сохраняются по "
+        "возможности), для Instagram — 2200 символами.</i>",
+    ]
+    return "\n".join(lines)
+
+
+def clip_banner_select_text(detail: ClipDetail, banners: list[BannerView]) -> str:
+    lines = [
+        f"🖼 <b>Баннер для нарезки #{detail.id}</b>",
+        "",
+        f"Сейчас: {escape(detail.banner_name) if detail.banner_name else 'без баннера'}",
+        "",
+    ]
+    if not banners:
+        lines.append(
+            "В библиотеке пока нет включённых баннеров. Добавьте баннер в разделе «🖼 Баннеры»."
+        )
+    else:
+        lines.append("Выберите баннер из списка ниже или отключите баннер для этой нарезки.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Публикации
+# ---------------------------------------------------------------------------
+
+
+def publication_status_line(
+    platform: str,
+    status: str | None,
+    error: str | None,
+    *,
+    enabled: bool,
+    connected: bool,
+) -> str:
+    label = PLATFORM_LABELS.get(platform, platform)
+    if status is None:
+        state = "ещё не публиковалась"
+    else:
+        state = PUBLICATION_STATUS_LABELS.get(status, status)
+    line = f"• {label}: <b>{escape(state)}</b>"
+    if status not in ("published",):
+        reasons = []
+        if not enabled:
+            reasons.append("публикация отключена в настройках")
+        if not connected:
+            reasons.append("аккаунт не подключён")
+        if reasons:
+            line += f" — {', '.join(reasons)}"
+    if error and status in ("failed", "publishing_failed"):
+        line += f"\n  Причина: {escape(_shorten(error, 300))}"
+    return line
+
+
+def publication_clip_text(view: ApprovedClipPublicationView) -> str:
+    status_label = STREAM_STATUS_LABELS.get(view.clip_status, view.clip_status)
+    lines = [
+        f"📤 <b>Публикация нарезки #{view.clip_id}</b>",
+        "",
+        f"Стример: {escape(view.streamer_name)}",
+        f"Оценка: {view.score}/100",
+        f"Статус нарезки: {escape(status_label)}",
+    ]
+    if view.duration:
+        lines.append(f"Длительность: {format_duration(view.duration)}")
+    lines.extend(
+        [
+            "",
+            publication_status_line(
+                "tiktok",
+                view.tiktok_status,
+                view.tiktok_error,
+                enabled=view.tiktok_enabled,
+                connected=view.tiktok_connected,
+            ),
+            publication_status_line(
+                "instagram",
+                view.instagram_status,
+                view.instagram_error,
+                enabled=view.instagram_enabled,
+                connected=view.instagram_connected,
+            ),
+            "",
+            "<i>Нажмите на платформу, чтобы перейти к экрану подтверждения. Публикация "
+            "начнётся только после нажатия «✅ Подтвердить публикацию».</i>",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def publication_confirm_text(
+    view: ApprovedClipPublicationView,
+    platform: str,
+    caption: str,
+    *,
+    paused: bool,
+) -> str:
+    label = PLATFORM_LABELS.get(platform, platform)
+    retry = ""
+    if platform == "tiktok" and view.tiktok_status == "failed":
+        retry = (
+            "\n⚠️ Предыдущая попытка не удалась. Прежде чем повторять, проверьте аккаунт "
+            "TikTok вручную: возможно, видео уже там.\n"
+        )
+    if platform == "instagram" and view.instagram_status == "failed":
+        retry = (
+            "\n⚠️ Предыдущая попытка не удалась. Прежде чем повторять, проверьте аккаунт "
+            "Instagram вручную: возможно, Reels уже опубликован.\n"
+        )
+    pause_note = (
+        "\n⏸ Система сейчас на паузе. Публикация начнётся после возобновления (/start).\n"
+        if paused
+        else ""
+    )
+    detail = (
+        "Ролик будет отправлен напрямую через официальный Content Posting API. "
+        "Публикация считается успешной только после статуса PUBLISH_COMPLETE от TikTok; "
+        "уровень приватности зависит от настроек приложения и аккаунта (по умолчанию "
+        "SELF_ONLY)."
+        if platform == "tiktok"
+        else "Ролик будет опубликован как Reels через официальный Instagram Graph API. "
+        "Instagram должен иметь возможность скачать видео по публичной HTTPS-ссылке "
+        "(INSTAGRAM_PUBLIC_MEDIA_BASE_URL)."
+    )
+    return (
+        f"⚠️ <b>Подтверждение публикации</b>\n\n"
+        f"Нарезка #{view.clip_id} → <b>{escape(label)}</b>\n"
+        f"{retry}{pause_note}\n"
+        f"<b>Подпись к публикации</b>\n{escape(caption or '(пустая подпись)')}\n\n"
+        f"<i>{escape(detail)}</i>\n\n"
+        "Нажимая «✅ Подтвердить публикацию», вы подтверждаете, что проверили ролик, "
+        "описание и права на публикацию. Это отдельное подтверждение после одобрения "
+        "нарезки. После отправки отменить публикацию из бота нельзя — удаление возможно "
+        "только вручную в приложении платформы."
+    )
+
+
+def platform_not_configured_text(platform: str, missing: str) -> str:
+    label = PLATFORM_LABELS.get(platform, platform)
+    return (
+        f"{label} не настроен для подключения аккаунта.\n\n"
+        f"Заполните в .env: {missing}\n"
+        "Создайте приложение в панели разработчика платформы, добавьте redirect URI из "
+        "настроек и перезапустите бота. Подробная инструкция — в README."
+    )
+
+
+def oauth_connect_text(platform: str, url: str) -> str:
+    label = PLATFORM_LABELS.get(platform, platform)
+    return (
+        f"🔗 <b>Подключение {label}</b>\n\n"
+        "1. Нажмите кнопку «Открыть страницу авторизации» ниже.\n"
+        "2. Войдите в аккаунт и разрешите доступ.\n"
+        "3. После подтверждения платформа вернёт вас на локальный адрес сервера — "
+        "увидите страницу «Аккаунт подключён».\n"
+        "4. Вернитесь в Telegram и нажмите «🔄 Обновить» в разделе «📤 Публикации».\n\n"
+        "<i>Ссылка действует 20 минут и может быть использована один раз. Токены "
+        "хранятся в базе в зашифрованном виде.</i>"
+    )

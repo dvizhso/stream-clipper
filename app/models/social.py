@@ -20,6 +20,7 @@ from app.models.base import Base, TimestampMixin
 
 PLATFORMS = ("tiktok", "instagram")
 PUBLICATION_STATUSES = ("pending", "publishing", "published", "failed")
+OAUTH_STATE_TTL_MINUTES = 20
 
 
 class SocialAccount(TimestampMixin, Base):
@@ -62,10 +63,22 @@ class Publication(TimestampMixin, Base):
     platform: Mapped[str] = mapped_column(String(16), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
     external_post_id: Mapped[str | None] = mapped_column(String(128))
+    external_url: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     clip: Mapped["Clip"] = relationship(back_populates="publications")  # type: ignore[name-defined]
+
+
+class OAuthState(TimestampMixin, Base):
+    """Одноразовый state для OAuth-авторизации TikTok/Instagram."""
+
+    __tablename__ = "oauth_states"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    platform: Mapped[str] = mapped_column(String(16), nullable=False)
+    state: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 if TYPE_CHECKING:

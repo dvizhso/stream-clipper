@@ -30,6 +30,7 @@ class PendingClipView:
     status: str
     duration: float | None
     created_at: datetime | None
+    error_message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,12 @@ class StreamerView:
     tracking_enabled: bool
     permission_status: str
     created_at: datetime | None
+    twitch_id: str | None = None
+    permission_source: str | None = None
+    permission_notes: str | None = None
+    permission_verified_at: datetime | None = None
+    editing_allowed: bool = False
+    redistribution_allowed: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,9 @@ class BannerView:
     type: str
     enabled: bool
     default_enabled: bool
+    placement: str = "top_right"
+    file_size_bytes: int | None = None
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +79,8 @@ class PublicationView:
     error_message: str | None
     published_at: datetime | None
     created_at: datetime | None
+    external_url: str | None = None
+    external_post_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,7 +116,34 @@ def list_pending_clips(session: Session, limit: int = 10) -> list[PendingClipVie
     ]
 
 
-def list_streamers(session: Session, limit: int = 20) -> list[StreamerView]:
+def list_failed_clips(session: Session, limit: int = 10) -> list[PendingClipView]:
+    """Нарезки, сборка которых завершилась ошибкой (можно повторить)."""
+    stmt = (
+        select(Clip, Moment, Streamer)
+        .join(Moment, Clip.moment_id == Moment.id)
+        .join(Stream, Moment.stream_id == Stream.id)
+        .join(Streamer, Stream.streamer_id == Streamer.id)
+        .where(Clip.status == "failed")
+        .order_by(Clip.updated_at.desc(), Clip.id.desc())
+        .limit(limit)
+    )
+    rows = session.execute(stmt).all()
+    return [
+        PendingClipView(
+            id=clip.id,
+            streamer_name=streamer.username,
+            score=moment.score,
+            category=moment.category,
+            status=clip.status,
+            duration=clip.duration,
+            created_at=clip.created_at,
+            error_message=clip.error_message,
+        )
+        for clip, moment, streamer in rows
+    ]
+
+
+def list_streamers(session: Session, limit: int = 50) -> list[StreamerView]:
     streamers = session.scalars(
         select(Streamer).order_by(Streamer.created_at.desc(), Streamer.id.desc()).limit(limit)
     ).all()
@@ -117,6 +156,12 @@ def list_streamers(session: Session, limit: int = 20) -> list[StreamerView]:
             tracking_enabled=item.tracking_enabled,
             permission_status=item.permission_status,
             created_at=item.created_at,
+            twitch_id=item.twitch_id,
+            permission_source=item.permission_source,
+            permission_notes=item.permission_notes,
+            permission_verified_at=item.permission_verified_at,
+            editing_allowed=item.editing_allowed,
+            redistribution_allowed=item.redistribution_allowed,
         )
         for item in streamers
     ]
@@ -131,6 +176,9 @@ def list_banners(session: Session) -> list[BannerView]:
             type=item.type,
             enabled=item.enabled,
             default_enabled=item.default_enabled,
+            placement=item.placement,
+            file_size_bytes=item.file_size_bytes,
+            created_at=item.created_at,
         )
         for item in banners
     ]
@@ -190,6 +238,8 @@ def list_recent_publications(session: Session, limit: int = 5) -> list[Publicati
             error_message=row.error_message,
             published_at=row.published_at,
             created_at=row.created_at,
+            external_url=row.external_url,
+            external_post_id=row.external_post_id,
         )
         for row in rows
     ]

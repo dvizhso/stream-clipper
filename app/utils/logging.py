@@ -40,6 +40,7 @@ def ensure_storage_dirs(storage_dir: Path) -> None:
     """Создаёт структуру папок для источников, нарезок, баннеров, логов и БД."""
     for name in (
         "sources",
+        "incoming",
         "clips",
         "thumbnails",
         "banners",

@@ -8,6 +8,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.models.base import Base, TimestampMixin
 
 BANNER_TYPES = ("gif", "png", "jpg", "mp4")
+BANNER_PLACEMENTS = ("top_left", "top_right", "center", "bottom_left", "bottom_right", "fullscreen")
 
 
 class Banner(TimestampMixin, Base):
@@ -23,5 +24,6 @@ class Banner(TimestampMixin, Base):
     file_path: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     type: Mapped[str] = mapped_column(String(16), nullable=False)
     file_size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    placement: Mapped[str] = mapped_column(String(16), nullable=False, default="top_right")
     default_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
