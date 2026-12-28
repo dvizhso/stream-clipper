@@ -18,7 +18,6 @@ from app.context import AppContext
 from app.models import (
     Clip,
     ClipEvent,
-    ClipMetadata,
     Moment,
     Publication,
     SocialAccount,

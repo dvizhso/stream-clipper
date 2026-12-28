@@ -18,7 +18,6 @@ from urllib.parse import parse_qs, urlparse
 import aiohttp
 import pytest
 from aiohttp import web
-from cryptography.fernet import Fernet
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
@@ -37,7 +36,7 @@ from app.services.publication_service import (
     queue_publication,
 )
 from app.services.settings_service import get_all_settings
-from tests.conftest import make_settings, seed_ready_clip
+from tests.conftest import seed_ready_clip
 from tests.test_publishing import _enable, _keys, _make_ctx
 
 

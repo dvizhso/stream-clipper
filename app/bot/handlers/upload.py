@@ -21,7 +21,6 @@ from app.bot.views import get_streamer_card_view
 from app.context import AppContext
 from app.models import Stream
 from app.services import source_service, streamer_service
-from app.services.storage import storage_path
 
 logger = logging.getLogger(__name__)
 

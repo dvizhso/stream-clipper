@@ -17,7 +17,6 @@ from app.bot.keyboards import (
     oauth_connect_keyboard,
     publication_clip_keyboard,
     publication_confirm_keyboard,
-    publications_keyboard,
 )
 from app.bot.views import get_publications_view
 from app.context import AppContext

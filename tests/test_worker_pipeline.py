@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -23,10 +22,8 @@ from app.models import (
     ClipSettings,
     Moment,
     ProcessedInterval,
-    Publication,
     Stream,
 )
-from app.models.base import utcnow
 from app.rendering.ffmpeg import probe_media
 from app.services import banner_service, clip_service, source_service, streamer_service, system_service
 from app.services.clip_service import ClipError
@@ -296,11 +293,21 @@ def test_worker_end_to_end_upload_analysis_render_and_dedup(tmp_path):
             )
 
             notes: list[str] = []
+            video_notes: list[tuple] = []
 
             async def notifier(text: str) -> None:
                 notes.append(text)
 
-            worker = Worker(ctx, notifier=notifier, poll_interval=0.05, enable_twitch=False)
+            async def video_notifier(path, caption: str) -> None:
+                video_notes.append((Path(path), caption))
+
+            worker = Worker(
+                ctx,
+                notifier=notifier,
+                video_notifier=video_notifier,
+                poll_interval=0.05,
+                enable_twitch=False,
+            )
             for _ in range(6):
                 worked = await worker.run_once(allow_discovery=False, force_scan=False)
                 with ctx.session() as session:
@@ -373,10 +380,20 @@ def test_worker_end_to_end_upload_analysis_render_and_dedup(tmp_path):
             assert info.duration == pytest.approx(8.0, abs=0.3)
 
             assert any("Анализ завершён" in note and "Найдено моментов: 1" in note for note in notes)
-            assert any("готова к проверке" in note and f"#{clip_id}" in note for note in notes)
+
+            # Готовое смонтированное видео автоматически отправлено владельцу
+            # (вместо отдельного текстового уведомления «готова к проверке»)
+            assert len(video_notes) == 1
+            sent_path, sent_caption = video_notes[0]
+            assert sent_path.name == f"clip_{clip_id}.mp4"
+            assert sent_path.is_file()
+            assert "готова к проверке" in sent_caption
+            assert f"#{clip_id}" in sent_caption
+            assert not any("готова к проверке" in note for note in notes)
 
             # Повторный анализ того же потока не создаёт дублей (processed intervals)
             notes_before = len(notes)
+            video_notes_before = len(video_notes)
             with ctx.session() as session:
                 stream = session.get(Stream, stream_id)
                 stream.status = "pending_analysis"
@@ -389,6 +406,7 @@ def test_worker_end_to_end_upload_analysis_render_and_dedup(tmp_path):
                 assert stream.error_message is None
             # Новых нарезок и уведомлений о них нет — дубли предотвращены
             assert notes[notes_before:] == []
+            assert len(video_notes) == video_notes_before
         finally:
             ctx.dispose()
 

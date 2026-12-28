@@ -60,7 +60,13 @@ async def run(settings: Settings) -> None:
     async def notify_owner(text: str) -> None:
         await bot.send_message(settings.owner_telegram_id, text)
 
-    worker = Worker(ctx, notifier=notify_owner)
+    async def notify_owner_video(path, caption: str) -> None:
+        """Автоматическая отправка готового смонтированного видео владельцу."""
+        from aiogram.types import FSInputFile  # локальный импорт ради --check
+
+        await bot.send_video(settings.owner_telegram_id, FSInputFile(path), caption=caption)
+
+    worker = Worker(ctx, notifier=notify_owner, video_notifier=notify_owner_video)
     callback_runner = None
     try:
         me = await bot.get_me()

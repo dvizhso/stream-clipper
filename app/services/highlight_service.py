@@ -2,20 +2,17 @@
 
 from __future__ import annotations
 
-import logging
 import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
 
 from app.analysis.audio import analyze_waveform, extract_analysis_audio
 from app.analysis.scoring import HighlightChoice, select_highlights
 from app.analysis.transcript import (
     Segment,
-    deserialize_segments,
     serialize_segments,
     transcribe_video,
 )
@@ -36,7 +33,6 @@ from app.services.metadata_service import ensure_metadata_for_clip
 from app.services.settings_service import get_all_settings
 from app.services.storage import storage_path
 from app.services.streamer_service import has_processing_permission
-from app.utils.defaults import SETTING_SPECS
 
 
 class AnalysisError(RuntimeError):

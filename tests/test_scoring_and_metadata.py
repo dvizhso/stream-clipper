@@ -12,7 +12,7 @@ from app.analysis.scoring import (
 )
 from app.analysis.transcript import Segment
 from app.metadata.captions import build_caption, generate_metadata, normalize_hashtags
-from app.models import Clip, ClipMetadata, ClipSettings, Moment, Stream, Streamer
+from app.models import Clip, ClipMetadata, ClipSettings, Moment, Stream
 from app.services import streamer_service
 from app.services.metadata_service import (
     caption_for_clip,

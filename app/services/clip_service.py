@@ -22,7 +22,6 @@ from app.models import (
     Stream,
     Streamer,
 )
-from app.models.base import utcnow
 from app.models.banner import BANNER_PLACEMENTS
 from app.rendering import renderer as video_renderer
 from app.rendering.ffmpeg import MediaToolError

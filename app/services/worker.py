@@ -17,7 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.context import AppContext
-from app.models import Clip, ClipEvent, Publication, Stream, Streamer
+from app.models import Clip, Stream, Streamer
 from app.models.base import utcnow
 from app.services.clip_service import ClipError, add_event, load_clip_detail, render_clip_job
 from app.services.highlight_service import AnalysisError, analyze_stream
@@ -27,12 +27,14 @@ from app.services.publication_service import (
 )
 from app.services.settings_service import get_all_settings
 from app.services.source_service import scan_incoming
+from app.services.storage import storage_path
 from app.services.system_service import is_running
 from app.services.twitch_discovery import discover_twitch
 
 logger = logging.getLogger(__name__)
 
 Notifier = Callable[[str], Awaitable[None]]
+VideoNotifier = Callable[..., Awaitable[None]]
 
 
 def remaining_daily_clips(session: Session) -> int:
@@ -83,11 +85,13 @@ class Worker:
         ctx: AppContext,
         *,
         notifier: Notifier | None = None,
+        video_notifier: VideoNotifier | None = None,
         poll_interval: float = 1.5,
         enable_twitch: bool = True,
     ) -> None:
         self.ctx = ctx
         self.notifier = notifier
+        self.video_notifier = video_notifier
         self.poll_interval = max(0.05, poll_interval)
         self.enable_twitch = enable_twitch
         self._task: asyncio.Task | None = None
@@ -102,6 +106,17 @@ class Worker:
             await self.notifier(text)
         except Exception:  # noqa: BLE001
             logger.exception("Не удалось отправить уведомление в Telegram")
+
+    async def _notify_video(self, path, caption: str) -> None:
+        """Отправляет готовое видео владельцу; при сбое — обычное текстовое уведомление."""
+        if self.video_notifier is None:
+            await self._notify(caption)
+            return
+        try:
+            await self.video_notifier(path, caption)
+        except Exception:  # noqa: BLE001
+            logger.exception("Не удалось отправить видео нарезки в Telegram")
+            await self._notify(caption)
 
     @property
     def is_running(self) -> bool:
@@ -363,12 +378,23 @@ class Worker:
             with ctx.session() as session:
                 detail = load_clip_detail(session, clip_id)
             if detail is not None:
-                await self._notify(
+                caption = (
                     f"✅ Нарезка #{clip_id} готова к проверке\n"
                     f"Стример: {detail.streamer_name}\n"
                     f"Оценка: {detail.score}/100\n"
                     f"Длительность: {round(detail.duration or 0)} сек\n\n"
-                    "Откройте «🎬 Новые нарезки», чтобы посмотреть видео, при необходимости "
-                    "отредактировать и одобрить."
+                    "Откройте «🎬 Новые нарезки», чтобы отредактировать и одобрить нарезку "
+                    "или отклонить её."
                 )
+                video_path = None
+                if detail.file_path:
+                    try:
+                        video_path = storage_path(ctx.settings, detail.file_path)
+                    except Exception:  # noqa: BLE001
+                        video_path = None
+                if video_path is not None and video_path.exists():
+                    # Готовое смонтированное видео сразу уходит владельцу
+                    await self._notify_video(video_path, caption)
+                else:
+                    await self._notify(caption)
         return True
