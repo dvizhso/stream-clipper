@@ -19,7 +19,13 @@ from PIL import Image
 from sqlalchemy import func, select
 
 from app.bot.builder import build_dispatcher, create_bot
-from app.bot.keyboards import MENU_METADATA, MENU_NEW_CLIPS, MENU_PUBLICATIONS, MENU_STATS
+from app.bot.keyboards import (
+    MENU_METADATA,
+    MENU_NEW_CLIPS,
+    MENU_PUBLICATIONS,
+    MENU_SETTINGS,
+    MENU_STATS,
+)
 from app.bot.main import bootstrap
 from app.models import (
     Banner,
@@ -666,6 +672,139 @@ def test_multi_account_switch_and_target_choice_via_fake_telegram(tmp_path):
                 assert first.encrypted_tokens is None
                 assert second.connection_status == "connected"
                 assert second.is_active is True
+
+            assert server.unknown_methods == []
+            assert not polling_task.done(), "polling завершился с ошибкой"
+        finally:
+            polling_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await polling_task
+            await bot.session.close()
+            ctx.dispose()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_new_video_button_and_settings_secondary_sections_via_fake_telegram(tmp_path):
+    """Кнопка «🎬 Новое видео» выдаёт готовые нарезки по очереди, а вторичные разделы — из настроек."""
+
+    async def scenario() -> None:
+        base_settings = make_settings(tmp_path)
+        server = FakeTelegramServer(base_settings.bot_token.get_secret_value())
+        base_url = await server.start()
+        settings = make_settings(
+            tmp_path,
+            telegram_api_base_url=base_url,
+            token_encryption_key=Fernet.generate_key().decode("ascii"),
+        )
+        ctx = bootstrap(settings)
+        bot = create_bot(settings)
+        dp = build_dispatcher(ctx)
+        polling_task = asyncio.create_task(
+            dp.start_polling(
+                bot,
+                polling_timeout=1,
+                allowed_updates=dp.resolve_used_update_types(),
+                handle_signals=False,
+                close_bot_session=True,
+            )
+        )
+
+        async def wait_sent(n: int, what: str = "сообщение") -> dict:
+            await _wait_for(lambda: len(server.sent_messages) >= n, description=f"{what} (#{n})")
+            return server.sent_messages[n - 1]
+
+        async def wait_video(n: int, what: str = "видео") -> dict:
+            await _wait_for(lambda: len(server.sent_videos) >= n, description=f"{what} (#{n})")
+            return server.sent_videos[n - 1]
+
+        async def wait_edited(n: int, what: str = "редактирование") -> dict:
+            await _wait_for(lambda: len(server.edited_messages) >= n, description=f"{what} (#{n})")
+            return server.edited_messages[n - 1]
+
+        async def wait_answer(n: int, what: str = "ответ на кнопку") -> dict:
+            await _wait_for(lambda: len(server.callback_answers) >= n, description=f"{what} (#{n})")
+            return server.callback_answers[n - 1]
+
+        def _approved_clip_id(card: dict) -> int:
+            callbacks = [
+                cb for cb in _inline_callback_data(card["reply_markup"]) if cb.startswith("clip:approve:")
+            ]
+            assert callbacks, card
+            return int(callbacks[0].split(":")[-1])
+
+        def _video_contains(video_request: dict, needle: str) -> bool:
+            return any(isinstance(value, str) and needle in value for value in video_request.values())
+
+        try:
+            await _wait_for(lambda: "getUpdates" in server.methods(), description="запуск polling")
+            server.push_message(OWNER_ID, "/start", first_name="Владелец")
+            await wait_sent(1, "приветствие")
+
+            first_id = seed_ready_clip(ctx, username="demo", status="ready_for_review", with_file=True)
+            second_id = seed_ready_clip(ctx, username="demo2", status="ready_for_review", with_file=True)
+
+            # В списке нарезок есть кнопка «🎬 Новое видео»
+            server.push_message(OWNER_ID, MENU_NEW_CLIPS)
+            clips_list = await wait_sent(2, "список нарезок")
+            assert "clip:new" in _inline_callback_data(clips_list["reply_markup"])
+
+            # Первое нажатие — приходит самая свежая нарезка (видео + карточка)
+            server.push_callback(OWNER_ID, "clip:new", message_id=9200)
+            await wait_answer(1, "ответ на «Новое видео»")
+            first_video = await wait_video(1, "видео первой нарезки")
+            first_card = await wait_sent(3, "карточка первой нарезки")
+            served_first = _approved_clip_id(first_card)
+            assert served_first == second_id
+            assert _video_contains(first_video, f"clip_{served_first}.mp4")
+            assert f"Нарезка #{served_first}" in first_card["text"]
+
+            # Второе нажатие — приходит следующая, ещё не показанная нарезка
+            server.push_callback(OWNER_ID, "clip:new", message_id=9200)
+            await wait_answer(2, "ответ на второе «Новое видео»")
+            second_video = await wait_video(2, "видео второй нарезки")
+            second_card = await wait_sent(4, "карточка второй нарезки")
+            served_second = _approved_clip_id(second_card)
+            assert served_second == first_id
+            assert served_second != served_first
+            assert _video_contains(second_video, f"clip_{served_second}.mp4")
+
+            # Когда готовых нарезок нет — понятное предупреждение вместо ошибки
+            with ctx.session() as session:
+                for clip in session.scalars(select(Clip)).all():
+                    clip.status = "approved"
+            server.push_callback(OWNER_ID, "clip:new", message_id=9200)
+            no_clips = await wait_answer(3, "ответ при отсутствии нарезок")
+            assert no_clips.get("show_alert") is True
+            assert "нет новых нарезок" in no_clips["text"].lower()
+
+            # Вторичные разделы доступны из «⚙️ Настройки»
+            server.push_message(OWNER_ID, MENU_SETTINGS)
+            settings_message = await wait_sent(5, "настройки")
+            settings_callbacks = _inline_callback_data(settings_message["reply_markup"])
+            assert "nav:banners" in settings_callbacks
+            assert "nav:stats" in settings_callbacks
+            assert "nav:control" in settings_callbacks
+
+            server.push_callback(OWNER_ID, "nav:stats", message_id=9200)
+            stats_view = await wait_edited(1, "статистика из настроек")
+            await wait_answer(4)
+            assert "Статистика" in stats_view["text"]
+            assert "nav:settings" in _inline_callback_data(stats_view["reply_markup"])
+
+            server.push_callback(OWNER_ID, "nav:control", message_id=9200)
+            control_view = await wait_edited(2, "управление из настроек")
+            await wait_answer(5)
+            assert "Управление системой" in control_view["text"]
+            assert "sys:pause" in _inline_callback_data(control_view["reply_markup"])
+            assert "nav:settings" in _inline_callback_data(control_view["reply_markup"])
+
+            server.push_callback(OWNER_ID, "nav:settings", message_id=9200)
+            back_view = await wait_edited(3, "возврат в настройки")
+            await wait_answer(6)
+            assert "Настройки" in back_view["text"]
+            assert "nav:stats" in _inline_callback_data(back_view["reply_markup"])
 
             assert server.unknown_methods == []
             assert not polling_task.done(), "polling завершился с ошибкой"

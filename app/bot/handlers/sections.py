@@ -16,6 +16,7 @@ from app.bot.keyboards import (
     MENU_SETTINGS,
     MENU_STATS,
     MENU_STREAMERS,
+    back_to_settings_keyboard,
 )
 from app.bot.views import (
     get_banners_view,
@@ -111,7 +112,7 @@ async def nav_streamers(callback: CallbackQuery, app: AppContext, state: FSMCont
 async def nav_banners(callback: CallbackQuery, app: AppContext, state: FSMContext) -> None:
     await state.clear()
     text, keyboard = get_banners_view(app)
-    await safe_edit(callback, text, keyboard)
+    await safe_edit(callback, text, back_to_settings_keyboard(keyboard))
     await callback.answer()
 
 
@@ -120,4 +121,27 @@ async def nav_pubs(callback: CallbackQuery, app: AppContext, state: FSMContext) 
     await state.clear()
     text, keyboard = get_publications_view(app)
     await safe_edit(callback, text, keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "nav:settings")
+async def nav_settings(callback: CallbackQuery, app: AppContext, state: FSMContext) -> None:
+    await state.clear()
+    text, keyboard = get_settings_view(app)
+    await safe_edit(callback, text, keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "nav:stats")
+async def nav_stats(callback: CallbackQuery, app: AppContext, state: FSMContext) -> None:
+    await state.clear()
+    await safe_edit(callback, get_stats_view(app), back_to_settings_keyboard())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "nav:control")
+async def nav_control(callback: CallbackQuery, app: AppContext, state: FSMContext) -> None:
+    await state.clear()
+    text, keyboard = get_control_view(app)
+    await safe_edit(callback, text, back_to_settings_keyboard(keyboard))
     await callback.answer()

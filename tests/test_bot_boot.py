@@ -14,7 +14,14 @@ from contextlib import suppress
 from sqlalchemy import select
 
 from app.bot.builder import build_dispatcher, create_bot
-from app.bot.keyboards import MENU_BUTTONS, MENU_CONTROL
+from app.bot.keyboards import (
+    MENU_BUTTONS,
+    MENU_CONTROL,
+    MENU_NEW_CLIPS,
+    MENU_PUBLICATIONS,
+    MENU_SETTINGS,
+    MENU_STREAMERS,
+)
 from app.bot.main import bootstrap
 from app.bot.texts import ACCESS_DENIED_CALLBACK, ACCESS_DENIED_MESSAGE
 from app.models import User
@@ -90,6 +97,13 @@ def test_bot_boot_and_owner_control_flow(tmp_path):
             assert welcome["chat_id"] == OWNER_ID
             assert "Добро пожаловать" in welcome["text"]
             assert _keyboard_labels(welcome["reply_markup"]) == list(MENU_BUTTONS)
+            # В главном меню — только 4 основных раздела
+            assert MENU_BUTTONS == (
+                MENU_NEW_CLIPS,
+                MENU_STREAMERS,
+                MENU_PUBLICATIONS,
+                MENU_SETTINGS,
+            )
 
             with ctx.session() as session:
                 users = session.scalars(select(User)).all()

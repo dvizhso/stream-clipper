@@ -37,25 +37,23 @@ if TYPE_CHECKING:
 
 PLATFORM_ORDER: tuple[str, ...] = ("tiktok", "instagram", "youtube")
 
-# Подписи кнопок главного меню (точные тексты из технического задания)
+# Подписи кнопок главного меню
 MENU_NEW_CLIPS = "🎬 Новые нарезки"
 MENU_STREAMERS = "📡 Мои стримеры"
 MENU_SETTINGS = "⚙️ Настройки"
+MENU_PUBLICATIONS = "📤 Публикации"
+# Вторичные разделы: остаются доступны из «⚙️ Настройки» и по командам
 MENU_BANNERS = "🖼 Баннеры"
 MENU_METADATA = "📝 Описания и хэштеги"
-MENU_PUBLICATIONS = "📤 Публикации"
 MENU_STATS = "📊 Статистика"
 MENU_CONTROL = "⏸ Управление системой"
 
+# В главном меню — только самое важное
 MENU_BUTTONS: tuple[str, ...] = (
     MENU_NEW_CLIPS,
     MENU_STREAMERS,
-    MENU_SETTINGS,
-    MENU_BANNERS,
-    MENU_METADATA,
     MENU_PUBLICATIONS,
-    MENU_STATS,
-    MENU_CONTROL,
+    MENU_SETTINGS,
 )
 
 # Порядок кнопок настроек по строкам
@@ -73,13 +71,11 @@ _SETTINGS_ROWS: tuple[tuple[str, ...], ...] = (
 
 
 def main_menu_keyboard() -> ReplyKeyboardMarkup:
-    """Постоянная клавиатура главного меню."""
+    """Постоянная клавиатура главного меню: только основные разделы."""
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=MENU_NEW_CLIPS), KeyboardButton(text=MENU_STREAMERS)],
-            [KeyboardButton(text=MENU_SETTINGS), KeyboardButton(text=MENU_BANNERS)],
-            [KeyboardButton(text=MENU_METADATA), KeyboardButton(text=MENU_PUBLICATIONS)],
-            [KeyboardButton(text=MENU_STATS), KeyboardButton(text=MENU_CONTROL)],
+            [KeyboardButton(text=MENU_PUBLICATIONS), KeyboardButton(text=MENU_SETTINGS)],
         ],
         resize_keyboard=True,
         is_persistent=True,
@@ -112,6 +108,25 @@ def settings_keyboard(values: Mapping[str, Any]) -> InlineKeyboardMarkup:
                 )
             )
         rows.append(row)
+    # Вторичные разделы, убранные из главного меню, доступны отсюда
+    rows.append(
+        [
+            InlineKeyboardButton(text="🖼 Баннеры", callback_data="nav:banners"),
+            InlineKeyboardButton(text="📊 Статистика", callback_data="nav:stats"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(text="⏸ Управление системой", callback_data="nav:control"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def back_to_settings_keyboard(base: InlineKeyboardMarkup | None = None) -> InlineKeyboardMarkup:
+    """Добавляет к клавиатуре вторичного раздела кнопку возврата в настройки."""
+    rows = list(base.inline_keyboard) if base is not None else []
+    rows.append([InlineKeyboardButton(text="⚙️ Назад в настройки", callback_data="nav:settings")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -294,7 +309,9 @@ def banner_delete_confirm_keyboard(banner_id: int) -> InlineKeyboardMarkup:
 def clips_list_keyboard(
     pending: list[Any], failed: list[Any]
 ) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = []
+    rows: list[list[InlineKeyboardButton]] = [
+        [_data_button("🎬 Новое видео", "clip:new")],
+    ]
     for clip in pending:
         rows.append(
             [

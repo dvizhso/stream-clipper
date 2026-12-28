@@ -9,6 +9,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, FSInputFile, Message
+from sqlalchemy import select
 
 from app.bot import texts
 from app.bot.helpers import safe_edit, short_alert
@@ -20,7 +21,8 @@ from app.bot.views import (
     get_clips_view,
 )
 from app.context import AppContext
-from app.services import clip_service, metadata_service
+from app.models import ClipEvent
+from app.services import clip_service, content_service, metadata_service
 from app.services.storage import storage_path
 
 logger = logging.getLogger(__name__)
@@ -79,6 +81,32 @@ async def _send_card(callback: CallbackQuery, app: AppContext, clip_id: int) -> 
             except TelegramAPIError as exc:
                 logger.warning("Не удалось отправить видео нарезки #%s: %s", clip_id, exc)
     await message.answer(card.text, reply_markup=card.keyboard)
+
+
+@router.callback_query(F.data == "clip:new")
+async def send_new_clip(callback: CallbackQuery, app: AppContext, state: FSMContext) -> None:
+    """Кнопка «🎬 Новое видео»: присылает следующую готовую нарезку на проверку."""
+    await state.clear()
+    with app.session() as session:
+        pending = content_service.list_pending_clips(session, limit=50)
+        if not pending:
+            await callback.answer("Пока нет новых нарезок", show_alert=True)
+            return
+        pending_ids = [clip.id for clip in pending]
+        served = set(
+            session.scalars(
+                select(ClipEvent.clip_id).where(
+                    ClipEvent.action == "review_requested",
+                    ClipEvent.clip_id.in_(pending_ids),
+                )
+            ).all()
+        )
+        # Сначала — самая свежая нарезка, которую ещё не присылали по этой кнопке;
+        # когда все показаны, начинаем круг заново с самой свежей.
+        target_id = next((clip.id for clip in pending if clip.id not in served), pending[0].id)
+        clip_service.add_event(session, target_id, "review_requested")
+    await callback.answer("🎬 Новая нарезка")
+    await _send_card(callback, app, target_id)
 
 
 @router.callback_query(F.data.startswith("clip:open:"))
