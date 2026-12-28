@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -33,6 +34,8 @@ from app.services.metadata_service import ensure_metadata_for_clip
 from app.services.settings_service import get_all_settings
 from app.services.storage import storage_path
 from app.services.streamer_service import has_processing_permission
+
+logger = logging.getLogger(__name__)
 
 
 class AnalysisError(RuntimeError):

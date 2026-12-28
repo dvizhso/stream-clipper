@@ -10,25 +10,48 @@ from urllib.parse import urlparse
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
+from sqlalchemy import select
 
 from app.bot import texts
 from app.bot.helpers import safe_edit
-from app.bot.keyboards import upload_prompt_keyboard
+from app.bot.keyboards import main_menu_keyboard, upload_prompt_keyboard
 from app.bot.views import get_streamer_card_view
 from app.context import AppContext
-from app.models import Stream
+from app.models import Stream, Streamer
 from app.services import source_service, streamer_service
 
 logger = logging.getLogger(__name__)
 
 router = Router(name="upload")
 
+# Стандартный Telegram Bot API отдаёт ботам файлы только до 20 МБ.
+TELEGRAM_BOT_API_DOWNLOAD_LIMIT = 20_000_000
+
 
 class UploadStates(StatesGroup):
     waiting_video = State()
+
+
+def telegram_file_limit_message(settings, file_size: int | None, streamer_name: str) -> str | None:
+    """Пояснение для файла больше лимита скачивания стандартного Bot API (или None)."""
+    if not file_size or file_size <= TELEGRAM_BOT_API_DOWNLOAD_LIMIT or settings.telegram_api_base_url:
+        return None
+    incoming_dir = (settings.storage_dir / "incoming").resolve()
+    return (
+        "⚠️ Файл больше 20 МБ: стандартный Telegram Bot API не позволяет ботам скачивать "
+        "такие файлы (даже если Telegram принял ваше сообщение).\n\n"
+        "Как запустить авто-монтаж:\n"
+        f"1. Скопируйте файл в папку {incoming_dir}\n"
+        f"2. Назовите его «{streamer_name}__Название.mp4» (два подчёркивания).\n"
+        "Бот сам подхватит его в течение нескольких секунд, проанализирует и пришлёт "
+        "готовые нарезки в чат.\n\n"
+        "Альтернатива для загрузки прямо в Telegram — собственный локальный Bot API-сервер "
+        "(до 2 ГБ, переменная TELEGRAM_API_BASE_URL в .env)."
+    )
 
 
 def _int(value: str) -> int | None:
@@ -143,6 +166,15 @@ async def _accept_file(
             f"⚠️ Файл больше допустимого размера ({app.settings.max_upload_size_mb} МБ). "
             "Отправьте файл меньше или положите его в storage/incoming."
         )
+        return
+    limit_note = telegram_file_limit_message(app.settings, file_size, streamer_name)
+    if limit_note:
+        logger.info(
+            "Telegram upload for %s exceeds Bot API download limit: file_size=%s",
+            streamer_name,
+            file_size,
+        )
+        await message.answer(limit_note)
         return
     original = file_name or "video.mp4"
     suffix = Path(original).suffix.lower()
@@ -297,4 +329,138 @@ async def receive_upload_other(message: Message, app: AppContext, state: FSMCont
         "📎 Отправьте видео, файл с видео или публичную http(s)-ссылку. Фото и другие файлы "
         "для загрузки потока не подходят. Для отмены нажмите «✖️ Отмена».",
         reply_markup=upload_prompt_keyboard(streamer_id) if streamer_id else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Видео, отправленное боту напрямую (без выбора стримера в меню)
+# ---------------------------------------------------------------------------
+
+
+async def _handle_direct_media(
+    message: Message,
+    app: AppContext,
+    state: FSMContext,
+    *,
+    kind: str,
+    file_id: str,
+    file_name: str | None,
+    mime_type: str | None,
+    file_size: int | None,
+    title_hint: str | None,
+) -> None:
+    """Запускает авто-монтаж для видео из чата, если стример определяется однозначно."""
+    with app.session() as session:
+        streamers = list(session.scalars(select(Streamer).order_by(Streamer.id)).all())
+        eligible = [item for item in streamers if streamer_service.has_processing_permission(item)]
+        target: tuple[int, str] | None = None
+        if len(eligible) == 1:
+            target = (eligible[0].id, eligible[0].username)
+        elif not eligible and len(streamers) == 1:
+            # Единственный стример без подтверждённых прав: покажем понятную причину отказа
+            target = (streamers[0].id, streamers[0].username)
+        eligible_names = ", ".join(item.username for item in eligible[:10])
+        total = len(streamers)
+
+    if target is None:
+        if total == 0:
+            await message.answer(
+                "⚠️ Сначала добавьте стримера и подтвердите права на его контент: "
+                "«📡 Мои стримеры» → «➕ Добавить стримера». После этого видео можно будет "
+                "просто отправлять боту в чат — авто-монтаж запустится сам.",
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+        if not eligible:
+            await message.answer(
+                "⚠️ Ни у одного стримера пока не подтверждены права на контент. Откройте "
+                "«📡 Мои стримеры» → карточку стримера и подтвердите права, затем отправьте видео снова.",
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+        await message.answer(
+            "⚠️ В системе несколько стримеров с подтверждёнными правами "
+            f"({eligible_names}). Чтобы выбрать, для какого из них видео, откройте "
+            "«📡 Мои стримеры» → нужный стример → «📤 Загрузить видео» и отправьте видео туда.",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+
+    target_id, target_name = target
+    logger.info(
+        "Direct %s received from Telegram for auto-editing: streamer=%s file_size=%s",
+        kind,
+        target_name,
+        file_size,
+    )
+    await state.set_state(UploadStates.waiting_video)
+    await state.update_data(streamer_id=target_id, streamer_name=target_name)
+    await _accept_file(
+        message,
+        app,
+        state,
+        file_id=file_id,
+        file_name=file_name,
+        mime_type=mime_type,
+        file_size=file_size,
+        title_hint=title_hint,
+    )
+
+
+@router.message(StateFilter(None), F.video)
+async def direct_video(message: Message, app: AppContext, state: FSMContext) -> None:
+    video = message.video
+    if video is None:
+        return
+    await _handle_direct_media(
+        message,
+        app,
+        state,
+        kind="video",
+        file_id=video.file_id,
+        file_name=video.file_name,
+        mime_type=video.mime_type,
+        file_size=video.file_size,
+        title_hint=message.caption,
+    )
+
+
+@router.message(StateFilter(None), F.animation)
+async def direct_animation(message: Message, app: AppContext, state: FSMContext) -> None:
+    animation = message.animation
+    if animation is None:
+        return
+    await _handle_direct_media(
+        message,
+        app,
+        state,
+        kind="animation",
+        file_id=animation.file_id,
+        file_name=animation.file_name or "video.mp4",
+        mime_type=animation.mime_type,
+        file_size=animation.file_size,
+        title_hint=message.caption,
+    )
+
+
+@router.message(StateFilter(None), F.document)
+async def direct_document(message: Message, app: AppContext, state: FSMContext) -> None:
+    document = message.document
+    if document is None:
+        return
+    suffix = Path(document.file_name or "").suffix.lower()
+    mime = (document.mime_type or "").lower()
+    if not mime.startswith("video/") and suffix not in source_service.VIDEO_EXTENSIONS:
+        await message.answer(texts.non_text_text(), reply_markup=main_menu_keyboard())
+        return
+    await _handle_direct_media(
+        message,
+        app,
+        state,
+        kind="document",
+        file_id=document.file_id,
+        file_name=document.file_name,
+        mime_type=document.mime_type,
+        file_size=document.file_size,
+        title_hint=message.caption,
     )

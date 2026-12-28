@@ -90,7 +90,10 @@ async def send_new_clip(callback: CallbackQuery, app: AppContext, state: FSMCont
     with app.session() as session:
         pending = content_service.list_pending_clips(session, limit=50)
         if not pending:
-            await callback.answer("Пока нет новых нарезок", show_alert=True)
+            await callback.answer(
+                "Пока нет новых нарезок. Отправьте видео боту в чат — запустится авто-монтаж.",
+                show_alert=True,
+            )
             return
         pending_ids = [clip.id for clip in pending]
         served = set(

@@ -26,6 +26,7 @@ from app.bot.keyboards import (
     MENU_SETTINGS,
     MENU_STATS,
 )
+from app.bot.handlers.upload import telegram_file_limit_message
 from app.bot.main import bootstrap
 from app.models import (
     Banner,
@@ -41,7 +42,7 @@ from app.models import (
 from app.models.base import utcnow
 from app.publishing.tokens import encrypt_json
 from app.services.settings_service import get_setting, set_setting
-from tests.conftest import OWNER_ID, make_settings, seed_ready_clip
+from tests.conftest import OWNER_ID, make_settings, seed_ready_clip, seed_verified_streamer
 from tests.fake_telegram import FakeTelegramServer
 
 
@@ -817,3 +818,102 @@ def test_new_video_button_and_settings_secondary_sections_via_fake_telegram(tmp_
             await server.stop()
 
     asyncio.run(scenario())
+
+
+def test_direct_video_message_starts_auto_editing_via_fake_telegram(tmp_path):
+    """Видео, отправленное боту напрямую в чат, сразу ставится в очередь авто-монтажа."""
+
+    async def scenario() -> None:
+        base_settings = make_settings(tmp_path)
+        server = FakeTelegramServer(base_settings.bot_token.get_secret_value())
+        base_url = await server.start()
+        settings = make_settings(tmp_path, telegram_api_base_url=base_url)
+        ctx = bootstrap(settings)
+        bot = create_bot(settings)
+        dp = build_dispatcher(ctx)
+        polling_task = asyncio.create_task(
+            dp.start_polling(
+                bot,
+                polling_timeout=1,
+                allowed_updates=dp.resolve_used_update_types(),
+                handle_signals=False,
+                close_bot_session=True,
+            )
+        )
+
+        async def wait_sent(n: int, what: str = "сообщение") -> dict:
+            await _wait_for(lambda: len(server.sent_messages) >= n, description=f"{what} (#{n})")
+            return server.sent_messages[n - 1]
+
+        try:
+            await _wait_for(lambda: "getUpdates" in server.methods(), description="запуск polling")
+            file_bytes = b"\x00\x00\x00\x18ftypmp42" + b"x" * 2048
+
+            # Без стримера видео не принимается, но бот объясняет, что сделать
+            server.register_file("direct-0", file_bytes)
+            server.push_video(OWNER_ID, file_id="direct-0", caption="Без стримера")
+            no_streamer = await wait_sent(1, "подсказка без стримера")
+            assert "Сначала добавьте стримера" in no_streamer["text"]
+            with ctx.session() as session:
+                assert session.scalar(select(Stream)) is None
+
+            streamer_id = seed_verified_streamer(ctx, "direct_star")
+
+            # Один подтверждённый стример — видео из чата сразу уходит в авто-монтаж
+            server.register_file("direct-1", file_bytes)
+            server.push_video(
+                OWNER_ID,
+                file_id="direct-1",
+                file_name="stream.mp4",
+                caption="Стрим напрямую",
+            )
+            accepted = await wait_sent(2, "принятие видео из чата")
+            assert "Видео принято" in accepted["text"]
+            assert "direct_star" in accepted["text"]
+            assert "Стрим напрямую" in accepted["text"]
+            with ctx.session() as session:
+                stream = session.scalar(select(Stream))
+                assert stream is not None
+                assert stream.streamer_id == streamer_id
+                assert stream.status == "pending_analysis"
+                assert stream.title == "Стрим напрямую"
+                assert (ctx.settings.storage_dir / (stream.source_path or "")).is_file()
+
+            # Если подтверждённых стримеров несколько — просим выбрать через меню
+            seed_verified_streamer(ctx, "second_star")
+            server.register_file("direct-2", file_bytes)
+            server.push_video(OWNER_ID, file_id="direct-2", caption="Кому это?")
+            ambiguous = await wait_sent(3, "выбор стримера при неоднозначности")
+            assert "несколько стримеров" in ambiguous["text"]
+            assert "direct_star" in ambiguous["text"]
+            assert "second_star" in ambiguous["text"]
+            with ctx.session() as session:
+                assert len(session.scalars(select(Stream)).all()) == 1
+
+            assert server.unknown_methods == []
+            assert not polling_task.done(), "polling завершился с ошибкой"
+        finally:
+            polling_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await polling_task
+            await bot.session.close()
+            ctx.dispose()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_upload_over_20mb_explains_local_folder_workflow(tmp_path):
+    """Файл больше 20 МБ для стандартного Bot API: понятное объяснение про storage/incoming."""
+    settings = make_settings(tmp_path)
+    assert settings.telegram_api_base_url is None
+    note = telegram_file_limit_message(settings, 25_000_000, "jynxzi")
+    assert note is not None
+    assert "20 МБ" in note
+    assert "jynxzi__Название.mp4" in note
+    assert "incoming" in note
+    assert telegram_file_limit_message(settings, 19_000_000, "jynxzi") is None
+    assert telegram_file_limit_message(settings, None, "jynxzi") is None
+
+    custom = make_settings(tmp_path, telegram_api_base_url="http://127.0.0.1:9999")
+    assert telegram_file_limit_message(custom, 25_000_000, "jynxzi") is None
