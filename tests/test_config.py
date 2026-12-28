@@ -100,3 +100,35 @@ def test_youtube_settings_defaults_and_validation():
             youtube_category_id="people-and-blogs",
         )
     assert "YOUTUBE_CATEGORY_ID" in describe_config_error(exc_info.value)
+
+
+def test_mini_app_url_requires_https_and_builds_entry_url():
+    default = Settings(_env_file=None, bot_token=TEST_BOT_TOKEN, owner_telegram_id=1)
+    assert default.mini_app_url is None
+    assert default.mini_app_entry_url is None
+
+    root = Settings(
+        _env_file=None,
+        bot_token=TEST_BOT_TOKEN,
+        owner_telegram_id=1,
+        mini_app_url="https://clips.example.com/",
+    )
+    assert root.mini_app_url == "https://clips.example.com"
+    assert root.mini_app_entry_url == "https://clips.example.com/app/"
+
+    full = Settings(
+        _env_file=None,
+        bot_token=TEST_BOT_TOKEN,
+        owner_telegram_id=1,
+        mini_app_url="https://clips.example.com/app/",
+    )
+    assert full.mini_app_entry_url == "https://clips.example.com/app/"
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            bot_token=TEST_BOT_TOKEN,
+            owner_telegram_id=1,
+            mini_app_url="http://clips.example.com",
+        )
+    assert "MINI_APP_URL" in describe_config_error(exc_info.value)

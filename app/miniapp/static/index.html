@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#080b16">
+  <title>Stream Clipper — панель управления</title>
+  <link rel="stylesheet" href="/app/app.css">
+  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+  <script src="/app/app.js" defer></script>
+</head>
+<body>
+  <div class="aurora" aria-hidden="true">
+    <span class="aurora__blob aurora__blob--one"></span>
+    <span class="aurora__blob aurora__blob--two"></span>
+    <span class="aurora__blob aurora__blob--three"></span>
+    <span class="aurora__grid"></span>
+  </div>
+
+  <div id="app" class="app-shell">
+    <header class="topbar reveal" style="--i: 0">
+      <div class="brand">
+        <div class="brand__mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="26" height="26">
+            <path d="M12.4 9.2v13.6c0 .9 1 1.5 1.8 1L24.4 17c.7-.4.7-1.5 0-1.9L14.2 8.3c-.8-.5-1.8.1-1.8.9Z" fill="currentColor"/>
+            <circle cx="7.2" cy="8.8" r="2.1" fill="currentColor" opacity=".55"/>
+            <circle cx="7.2" cy="23.2" r="2.1" fill="currentColor" opacity=".55"/>
+          </svg>
+        </div>
+        <div class="brand__text">
+          <span class="brand__name">STREAM CLIPPER</span>
+          <span class="brand__sub" id="viewerLine">Панель управления</span>
+        </div>
+      </div>
+      <button type="button" class="icon-btn" id="refreshBtn" aria-label="Обновить данные" title="Обновить">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path d="M20 11a8 8 0 1 0-2.3 6.1M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+    </header>
+
+    <section id="gate" class="gate card reveal" hidden>
+      <div class="gate__icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="30" height="30">
+          <path d="M12 3 4.5 6.2v5.4c0 4.4 3.1 8.2 7.5 9.4 4.4-1.2 7.5-5 7.5-9.4V6.2L12 3Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          <path d="m9.4 12.1 1.9 2 3.4-3.7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <h1 id="gateTitle">Откройте приложение из Telegram</h1>
+      <p id="gateText">Это защищённая панель владельца Stream Clipper. Данные доступны только внутри Telegram — по кнопке меню бота.</p>
+      <div class="gate__steps" id="gateSteps">
+        <div class="gate__step"><span>1</span>Вернитесь в чат с ботом</div>
+        <div class="gate__step"><span>2</span>Нажмите кнопку «Панель» слева от поля ввода</div>
+        <div class="gate__step"><span>3</span>Видео по кнопке придёт в этот же чат</div>
+      </div>
+    </section>
+
+    <section id="loading" class="loading" aria-label="Загрузка данных">
+      <div class="skeleton skeleton--hero"></div>
+      <div class="skeleton skeleton--tabs"></div>
+      <div class="skeleton skeleton--card"></div>
+      <div class="skeleton skeleton--card"></div>
+    </section>
+
+    <main id="main" hidden>
+      <section class="hero card reveal" style="--i: 1" aria-labelledby="heroTitle">
+        <div class="hero__glow" aria-hidden="true"></div>
+        <div class="hero__top">
+          <div>
+            <p class="eyebrow" id="greeting">Добро пожаловать</p>
+            <h1 class="hero__title" id="heroTitle">Центр управления</h1>
+          </div>
+          <button type="button" class="status-pill" id="quickToggle" aria-label="Пауза или запуск обработки">
+            <span class="status-pill__dot" aria-hidden="true"></span>
+            <span id="quickToggleLabel">Загрузка…</span>
+          </button>
+        </div>
+        <p class="hero__note" id="systemNote">Проверяем состояние системы…</p>
+        <div class="stats" id="statsGrid" aria-label="Статистика"></div>
+      </section>
+
+      <div id="errorBanner" class="banner banner--error" role="alert" hidden>
+        <span id="errorText">Не удалось загрузить данные.</span>
+        <button type="button" class="btn btn--soft btn--sm" id="retryBtn">Повторить</button>
+      </div>
+
+      <nav class="tabs card reveal" style="--i: 2" role="tablist" aria-label="Разделы">
+        <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="clips">
+          <span class="tab__icon" aria-hidden="true">🎬</span><span>Нарезки</span><em class="tab__badge" id="tabClipsBadge" hidden></em>
+        </button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="streamers">
+          <span class="tab__icon" aria-hidden="true">📡</span><span>Стримеры</span><em class="tab__badge" id="tabStreamersBadge" hidden></em>
+        </button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="publications">
+          <span class="tab__icon" aria-hidden="true">📤</span><span>Публикации</span><em class="tab__badge" id="tabPubsBadge" hidden></em>
+        </button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="system">
+          <span class="tab__icon" aria-hidden="true">⚙️</span><span>Система</span>
+        </button>
+      </nav>
+
+      <section class="panel is-active" id="panel-clips" role="tabpanel" data-panel="clips">
+        <div class="panel__head">
+          <div>
+            <h2 class="panel__title">Нарезки</h2>
+            <p class="panel__sub">Видео приходит только в чат с ботом. Здесь — оценки, статусы, одобрение и запуск отправки.</p>
+          </div>
+        </div>
+        <div class="chips" id="clipFilters" role="group" aria-label="Фильтр нарезок">
+          <button type="button" class="chip is-active" data-filter="all">Все</button>
+          <button type="button" class="chip" data-filter="pending">Ждут проверки</button>
+          <button type="button" class="chip" data-filter="ready">С видео</button>
+          <button type="button" class="chip" data-filter="failed">Ошибки</button>
+        </div>
+        <div class="list" id="clipsList"></div>
+      </section>
+
+      <section class="panel" id="panel-streamers" role="tabpanel" data-panel="streamers" hidden>
+        <div class="panel__head">
+          <div>
+            <h2 class="panel__title">Стримеры</h2>
+            <p class="panel__sub">Отслеживание и подтверждённые права на обработку контента.</p>
+          </div>
+        </div>
+        <div class="list" id="streamersList"></div>
+      </section>
+
+      <section class="panel" id="panel-publications" role="tabpanel" data-panel="publications" hidden>
+        <div class="panel__head">
+          <div>
+            <h2 class="panel__title">Публикации</h2>
+            <p class="panel__sub">Подключённые аккаунты и последние результаты публикаций.</p>
+          </div>
+        </div>
+        <div class="subsection">
+          <h3 class="subsection__title">Аккаунты</h3>
+          <div class="accounts" id="accountsList"></div>
+        </div>
+        <div class="subsection">
+          <h3 class="subsection__title">Последние публикации</h3>
+          <div class="list" id="publicationsList"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-system" role="tabpanel" data-panel="system" hidden>
+        <div class="panel__head">
+          <div>
+            <h2 class="panel__title">Система</h2>
+            <p class="panel__sub">Состояние обработки, подключения платформ и текущие настройки.</p>
+          </div>
+        </div>
+        <div class="list" id="systemList"></div>
+      </section>
+
+      <footer class="footer">
+        <span>Stream Clipper · только реальные данные вашей базы</span>
+        <span id="updatedAt"></span>
+      </footer>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite">
+    <span class="toast__icon" id="toastIcon" aria-hidden="true">✓</span>
+    <span class="toast__text" id="toastText"></span>
+  </div>
+</body>
+</html>

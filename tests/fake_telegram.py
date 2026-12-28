@@ -27,6 +27,7 @@ class FakeTelegramServer:
         self.sent_messages: list[dict[str, Any]] = []
         self.sent_videos: list[dict[str, Any]] = []
         self.sent_photos: list[dict[str, Any]] = []
+        self.menu_buttons: list[dict[str, Any]] = []
         self.edited_messages: list[dict[str, Any]] = []
         self.callback_answers: list[dict[str, Any]] = []
         self.unknown_methods: list[str] = []
@@ -418,6 +419,9 @@ class FakeTelegramServer:
                 message_id=data.get("message_id"),
             )
             return web.json_response({"ok": True, "result": message})
+        if method == "setChatMenuButton":
+            self.menu_buttons.append(data)
+            return web.json_response({"ok": True, "result": True})
         if method == "sendVideo":
             self.sent_videos.append(data)
             message = self._video_message(

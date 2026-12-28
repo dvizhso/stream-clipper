@@ -9,16 +9,62 @@ from __future__ import annotations
 import logging
 import re
 from html import escape
+from pathlib import Path
+from typing import Any, Awaitable, Callable
 
 from aiohttp import web
 
 from app.context import AppContext
+from app.miniapp import service as miniapp_service
+from app.miniapp.auth import MiniAppAuthError, validate_init_data
 from app.services.oauth_service import OAuthError, complete_authorization
 
 logger = logging.getLogger(__name__)
 
 _FILE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _CHUNK = 64 * 1024
+
+_MINAPP_STATIC_DIR = Path(__file__).resolve().parent.parent / "miniapp" / "static"
+_MINAPP_ASSETS: dict[str, str] = {
+    "index.html": "text/html",
+    "app.css": "text/css",
+    "app.js": "application/javascript",
+}
+_MINAPP_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' https://telegram.org; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "font-src 'self' data:; "
+    "frame-ancestors 'self' https://telegram.org https://web.telegram.org https://*.telegram.org; "
+    "base-uri 'none'; "
+    "form-action 'none'"
+)
+
+
+def _miniapp_json(payload: dict[str, Any], *, status: int = 200) -> web.Response:
+    return web.json_response(
+        payload,
+        status=status,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+def _serve_miniapp_asset(name: str) -> web.Response:
+    path = _MINAPP_STATIC_DIR / name
+    if not path.is_file():
+        raise web.HTTPNotFound()
+    headers = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
+    if name == "index.html":
+        headers["Content-Security-Policy"] = _MINAPP_CSP
+        headers["Referrer-Policy"] = "no-referrer"
+    return web.Response(
+        text=path.read_text(encoding="utf-8"),
+        content_type=_MINAPP_ASSETS[name],
+        charset="utf-8",
+        headers=headers,
+    )
 
 
 def _page(title: str, body: str) -> str:
@@ -54,7 +100,11 @@ def _error_page(message: str) -> str:
     return _page("Ошибка подключения", body)
 
 
-def create_callback_app(ctx: AppContext) -> web.Application:
+def create_callback_app(
+    ctx: AppContext,
+    *,
+    video_sender: "miniapp_service.VideoSender | None" = None,
+) -> web.Application:
     app = web.Application()
 
     async def health(_request: web.Request) -> web.Response:
@@ -72,12 +122,145 @@ def create_callback_app(ctx: AppContext) -> web.Application:
     async def media(request: web.Request) -> web.StreamResponse:
         return await _serve_export(ctx, request)
 
+    # ------------------------------------------------------------------
+    # Telegram Mini App: страница, статика и API только для владельца
+    # ------------------------------------------------------------------
+
+    async def miniapp_page(_request: web.Request) -> web.Response:
+        return _serve_miniapp_asset("index.html")
+
+    async def miniapp_css(_request: web.Request) -> web.Response:
+        return _serve_miniapp_asset("app.css")
+
+    async def miniapp_js(_request: web.Request) -> web.Response:
+        return _serve_miniapp_asset("app.js")
+
+    def authorize(request: web.Request):
+        init_data = (request.headers.get("X-Telegram-Init-Data") or "").strip()
+        if not init_data:
+            authorization = request.headers.get("Authorization") or ""
+            if authorization.lower().startswith("tma "):
+                init_data = authorization[4:].strip()
+        return validate_init_data(
+            init_data,
+            bot_token=ctx.settings.bot_token.get_secret_value(),
+            owner_telegram_id=ctx.settings.owner_telegram_id,
+            max_age_seconds=ctx.settings.mini_app_auth_max_age_seconds,
+        )
+
+    async def run_api(
+        request: web.Request,
+        action: Callable[[], Awaitable[dict[str, Any]]],
+    ) -> web.Response:
+        try:
+            user = authorize(request)
+            result = await action()
+            state = miniapp_service.build_state(ctx)
+            state["viewer"] = user.as_dict()
+            payload: dict[str, Any] = {
+                "ok": True,
+                "message": result.get("message", ""),
+                "state": state,
+            }
+            return _miniapp_json(payload)
+        except MiniAppAuthError as exc:
+            logger.warning("Mini App auth rejected: %s", exc)
+            return _miniapp_json({"ok": False, "error": str(exc)}, status=exc.status)
+        except miniapp_service.MiniAppActionError as exc:
+            return _miniapp_json({"ok": False, "error": exc.message}, status=exc.status)
+
+    def clip_id_from(request: web.Request) -> int:
+        raw = request.match_info.get("clip_id", "")
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise miniapp_service.MiniAppActionError("Некорректный идентификатор нарезки.") from exc
+        if value <= 0:
+            raise miniapp_service.MiniAppActionError("Некорректный идентификатор нарезки.")
+        return value
+
+    async def miniapp_state(request: web.Request) -> web.Response:
+        try:
+            user = authorize(request)
+        except MiniAppAuthError as exc:
+            logger.warning("Mini App auth rejected: %s", exc)
+            return _miniapp_json({"ok": False, "error": str(exc)}, status=exc.status)
+        payload = miniapp_service.build_state(ctx)
+        payload["ok"] = True
+        payload["viewer"] = user.as_dict()
+        return _miniapp_json(payload)
+
+    async def miniapp_send_video(request: web.Request) -> web.Response:
+        async def action() -> dict[str, Any]:
+            clip_id = clip_id_from(request)
+            return await miniapp_service.send_clip_video_to_chat(ctx, clip_id, video_sender)
+
+        return await run_api(request, action)
+
+    async def miniapp_approve(request: web.Request) -> web.Response:
+        async def action() -> dict[str, Any]:
+            return miniapp_service.approve_clip(ctx, clip_id_from(request))
+
+        return await run_api(request, action)
+
+    async def miniapp_reject(request: web.Request) -> web.Response:
+        async def action() -> dict[str, Any]:
+            return miniapp_service.reject_clip(ctx, clip_id_from(request))
+
+        return await run_api(request, action)
+
+    async def miniapp_retry(request: web.Request) -> web.Response:
+        async def action() -> dict[str, Any]:
+            return miniapp_service.retry_clip(ctx, clip_id_from(request))
+
+        return await run_api(request, action)
+
+    async def miniapp_system(request: web.Request) -> web.Response:
+        action_name = request.match_info.get("action", "")
+        mapping = {"pause": False, "resume": True}
+        if action_name not in mapping:
+            return _miniapp_json({"ok": False, "error": "Неизвестное действие системы."}, status=404)
+
+        async def action() -> dict[str, Any]:
+            return miniapp_service.set_system_running(ctx, mapping[action_name])
+
+        return await run_api(request, action)
+
+    async def miniapp_tracking(request: web.Request) -> web.Response:
+        async def action() -> dict[str, Any]:
+            try:
+                body = await request.json()
+            except Exception as exc:  # noqa: BLE001
+                raise miniapp_service.MiniAppActionError(
+                    "Ожидается JSON с полем enabled (true или false)."
+                ) from exc
+            if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+                raise miniapp_service.MiniAppActionError("Поле enabled должно быть true или false.")
+            return miniapp_service.set_streamer_tracking(
+                ctx, request.match_info.get("streamer_id", ""), body["enabled"]
+            )
+
+        return await run_api(request, action)
+
     app.router.add_get("/health", health)
     app.router.add_get("/tiktok/callback", tiktok_callback)
     app.router.add_get("/instagram/callback", instagram_callback)
     app.router.add_get("/youtube/callback", youtube_callback)
     # add_get в aiohttp автоматически регистрирует и HEAD для того же обработчика
     app.router.add_get("/media/{filename}", media)
+
+    # Telegram Mini App
+    app.router.add_get("/app", miniapp_page)
+    app.router.add_get("/app/", miniapp_page)
+    app.router.add_get("/app/app.css", miniapp_css)
+    app.router.add_get("/app/app.js", miniapp_js)
+    app.router.add_get("/api/miniapp/state", miniapp_state)
+    app.router.add_post("/api/miniapp/clips/{clip_id}/send-video", miniapp_send_video)
+    app.router.add_post("/api/miniapp/clips/{clip_id}/approve", miniapp_approve)
+    app.router.add_post("/api/miniapp/clips/{clip_id}/reject", miniapp_reject)
+    app.router.add_post("/api/miniapp/clips/{clip_id}/retry", miniapp_retry)
+    app.router.add_post("/api/miniapp/system/{action}", miniapp_system)
+    app.router.add_post("/api/miniapp/streamers/{streamer_id}/tracking", miniapp_tracking)
     return app
 
 
@@ -171,10 +354,14 @@ async def _serve_export(ctx: AppContext, request: web.Request) -> web.StreamResp
     return response
 
 
-async def start_callback_server(ctx: AppContext) -> web.AppRunner | None:
+async def start_callback_server(
+    ctx: AppContext,
+    *,
+    video_sender: "miniapp_service.VideoSender | None" = None,
+) -> web.AppRunner | None:
     """Запускает HTTP-сервер. При занятом порте бот продолжает работу без него."""
     settings = ctx.settings
-    app = create_callback_app(ctx)
+    app = create_callback_app(ctx, video_sender=video_sender)
     runner = web.AppRunner(app, access_log=None)
     try:
         await runner.setup()
@@ -191,7 +378,7 @@ async def start_callback_server(ctx: AppContext) -> web.AppRunner | None:
         await runner.cleanup()
         return None
     logger.info(
-        "OAuth callback server запущен: http://%s:%s",
+        "OAuth callback server запущен: http://%s:%s (Mini App: /app/)",
         settings.oauth_callback_host,
         settings.oauth_callback_port,
     )

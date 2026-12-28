@@ -10,7 +10,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from pathlib import Path
 
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import FSInputFile, MenuButtonWebApp, WebAppInfo
 from pydantic import ValidationError
 
 from app.bot.builder import build_dispatcher, create_bot
@@ -51,8 +54,28 @@ def bootstrap(settings: Settings) -> AppContext:
     return ctx
 
 
+async def configure_mini_app_menu_button(bot, settings: Settings) -> bool:
+    """Устанавливает кнопку меню Telegram WebApp, если задан публичный HTTPS-адрес."""
+    entry_url = settings.mini_app_entry_url
+    if not entry_url:
+        logger.info(
+            "MINI_APP_URL не задан: Mini App доступно локально по /app/, "
+            "но кнопка меню в Telegram не устанавливается"
+        )
+        return False
+    try:
+        await bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(text="🎬 Панель", web_app=WebAppInfo(url=entry_url))
+        )
+    except TelegramAPIError as exc:
+        logger.warning("Не удалось установить кнопку меню Mini App (%s): %s", entry_url, exc)
+        return False
+    logger.info("Кнопка меню Mini App установлена: %s", entry_url)
+    return True
+
+
 async def run(settings: Settings) -> None:
-    """Запускает бота, фоновый worker и HTTP-сервер OAuth до остановки процесса."""
+    """Запускает бота, фоновый worker и HTTP-сервер OAuth/Mini App до остановки процесса."""
     ctx = bootstrap(settings)
     bot = create_bot(settings)
     dp = build_dispatcher(ctx)
@@ -60,10 +83,8 @@ async def run(settings: Settings) -> None:
     async def notify_owner(text: str) -> None:
         await bot.send_message(settings.owner_telegram_id, text)
 
-    async def notify_owner_video(path, caption: str) -> None:
+    async def notify_owner_video(path: Path, caption: str) -> None:
         """Автоматическая отправка готового смонтированного видео владельцу."""
-        from aiogram.types import FSInputFile  # локальный импорт ради --check
-
         await bot.send_video(settings.owner_telegram_id, FSInputFile(path), caption=caption)
 
     worker = Worker(ctx, notifier=notify_owner, video_notifier=notify_owner_video)
@@ -71,7 +92,8 @@ async def run(settings: Settings) -> None:
     try:
         me = await bot.get_me()
         logger.info("Telegram bot @%s (id=%s) is starting polling", me.username, me.id)
-        callback_runner = await start_callback_server(ctx)
+        callback_runner = await start_callback_server(ctx, video_sender=notify_owner_video)
+        await configure_mini_app_menu_button(bot, settings)
         worker.start()
         await dp.start_polling(
             bot,

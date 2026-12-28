@@ -130,13 +130,21 @@ class Settings(BaseSettings):
     youtube_privacy_status: str = Field(default="private")
     youtube_category_id: str = Field(default="22")
 
-    # --- OAuth callback и отдача файлов ---
+    # --- OAuth callback, Mini App и отдача файлов ---
     oauth_callback_host: str = Field(default="127.0.0.1")
     oauth_callback_port: int = Field(default=8080, ge=1, le=65535)
     token_encryption_key: SecretStr | None = Field(
         default=None,
         description="Ключ Fernet для шифрования OAuth-токенов социальных сетей",
     )
+    mini_app_url: str | None = Field(
+        default=None,
+        description=(
+            "Публичный HTTPS-адрес этого сервера (домен или туннель) для Telegram Mini App; "
+            "бот открывает по нему /app/"
+        ),
+    )
+    mini_app_auth_max_age_seconds: int = Field(default=86400, ge=60, le=604800)
 
     # ------------------------------------------------------------------
     # Валидаторы
@@ -245,6 +253,21 @@ class Settings(BaseSettings):
             return None
         return _clean_url(value)
 
+    @field_validator("mini_app_url", mode="before")
+    @classmethod
+    def _validate_mini_app_url(cls, value: object) -> str | None:
+        raw = _optional_str(value)
+        if raw is None:
+            return None
+        cleaned = raw.rstrip("/")
+        if not cleaned.startswith("https://"):
+            raise ValueError(
+                "MINI_APP_URL должен начинаться с https:// — Telegram открывает мини-приложения только по HTTPS"
+            )
+        if len(cleaned) <= len("https://") or "." not in cleaned[len("https://"):]:
+            raise ValueError("MINI_APP_URL должен содержать домен, например https://clips.example.com")
+        return cleaned
+
     @field_validator("tiktok_privacy_level")
     @classmethod
     def _normalize_privacy(cls, value: str) -> str:
@@ -326,6 +349,15 @@ class Settings(BaseSettings):
             and self.youtube_client_secret
             and self.youtube_redirect_uri
         )
+
+    @property
+    def mini_app_entry_url(self) -> str | None:
+        """Полный адрес страницы Mini App для кнопки меню Telegram."""
+        if not self.mini_app_url:
+            return None
+        if self.mini_app_url.endswith("/app"):
+            return self.mini_app_url + "/"
+        return self.mini_app_url + "/app/"
 
     @property
     def highlight_weights(self) -> dict[str, float]:
