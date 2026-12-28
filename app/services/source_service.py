@@ -259,7 +259,33 @@ async def download_video_from_url(ctx: AppContext, url: str, destination: Path) 
                             f"Файл больше допустимого размера ({ctx.settings.max_upload_size_mb} МБ)."
                         )
                     filename = Path(unquote(urlparse(current).path)).name or "video.mp4"
-                    _safe_extension(filename)
+                    content_type = (
+                        response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                    )
+                    if content_type in ("text/html", "application/xhtml+xml", "application/json", "text/plain"):
+                        raise SourceError(
+                            "Ссылка ведёт на веб-страницу, а не на видеофайл. Нужна прямая ссылка "
+                            "на файл (MP4, MOV, WEBM и т.п.) или загрузка видео в чат/папку incoming."
+                        )
+                    try:
+                        _safe_extension(filename)
+                    except SourceError:
+                        if content_type.startswith("video/"):
+                            filename = f"{Path(filename).stem or 'video'}.mp4"
+                        elif content_type in (
+                            "application/vnd.apple.mpegurl",
+                            "application/x-mpegurl",
+                            "audio/mpegurl",
+                        ) or filename.lower().endswith(".m3u8"):
+                            raise SourceError(
+                                "Ссылка ведёт на потоковый плейлист (HLS/m3u8), а не на видеофайл. "
+                                "Нужна прямая ссылка на запись (MP4, MOV, WEBM и т.п.)."
+                            ) from None
+                        else:
+                            raise SourceError(
+                                "Ссылка ведёт не на видеофайл. Нужна прямая ссылка на MP4, MOV, "
+                                "WEBM, MKV и т.п. (страницы Twitch/YouTube не поддерживаются)."
+                            ) from None
                     downloaded = 0
                     with destination.open("wb") as handle:
                         async for chunk in response.content.iter_chunked(256 * 1024):

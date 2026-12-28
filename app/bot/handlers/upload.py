@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
@@ -278,20 +279,16 @@ async def receive_document(message: Message, app: AppContext, state: FSMContext)
     )
 
 
-@router.message(UploadStates.waiting_video, F.text, ~F.text.startswith("/"))
-async def receive_url(message: Message, app: AppContext, state: FSMContext) -> None:
-    data = await state.get_data()
-    streamer_id = _int(str(data.get("streamer_id", "")))
-    streamer_name = str(data.get("streamer_name") or "стример")
-    url = (message.text or "").strip()
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        await message.answer(
-            "⚠️ Отправьте публичную ссылку, начинающуюся с http:// или https://, либо "
-            "видео/файл. Для отмены нажмите «✖️ Отмена».",
-            reply_markup=upload_prompt_keyboard(streamer_id or 0) if streamer_id else None,
-        )
-        return
+async def _accept_url(
+    message: Message,
+    app: AppContext,
+    state: FSMContext,
+    *,
+    streamer_id: int,
+    streamer_name: str,
+    url: str,
+) -> None:
+    """Скачивает видео по публичной прямой ссылке и ставит поток в очередь анализа."""
     temp_path = _temp_dir(app) / f"url_{uuid.uuid4().hex}.mp4"
     processing = await message.answer("⏳ Скачиваю видео по ссылке…")
     try:
@@ -321,6 +318,27 @@ async def receive_url(message: Message, app: AppContext, state: FSMContext) -> N
     await processing.edit_text(texts.video_accepted_text(streamer_name, stream_id, final_title))
 
 
+@router.message(UploadStates.waiting_video, F.text, ~F.text.startswith("/"))
+async def receive_url(message: Message, app: AppContext, state: FSMContext) -> None:
+    data = await state.get_data()
+    streamer_id = _int(str(data.get("streamer_id", "")))
+    streamer_name = str(data.get("streamer_name") or "стример")
+    url = (message.text or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        await message.answer(
+            "⚠️ Отправьте публичную ссылку, начинающуюся с http:// или https://, либо "
+            "видео/файл. Для отмены нажмите «✖️ Отмена».",
+            reply_markup=upload_prompt_keyboard(streamer_id or 0) if streamer_id else None,
+        )
+        return
+    if streamer_id is None:
+        await state.clear()
+        await message.answer("Сессия загрузки устарела. Откройте «📡 Мои стримеры» и начните заново.")
+        return
+    await _accept_url(message, app, state, streamer_id=streamer_id, streamer_name=streamer_name, url=url)
+
+
 @router.message(UploadStates.waiting_video, ~F.text.startswith("/"))
 async def receive_upload_other(message: Message, app: AppContext, state: FSMContext) -> None:
     data = await state.get_data()
@@ -337,6 +355,49 @@ async def receive_upload_other(message: Message, app: AppContext, state: FSMCont
 # ---------------------------------------------------------------------------
 
 
+_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+
+
+async def _resolve_direct_target(message: Message, app: AppContext) -> tuple[int, str] | None:
+    """Определяет стримера для видео/ссылки из чата; при неоднозначности отвечает подсказкой."""
+    with app.session() as session:
+        streamers = list(session.scalars(select(Streamer).order_by(Streamer.id)).all())
+        eligible = [item for item in streamers if streamer_service.has_processing_permission(item)]
+        target: tuple[int, str] | None = None
+        if len(eligible) == 1:
+            target = (eligible[0].id, eligible[0].username)
+        elif not eligible and len(streamers) == 1:
+            # Единственный стример без подтверждённых прав: покажем понятную причину отказа
+            target = (streamers[0].id, streamers[0].username)
+        eligible_names = ", ".join(item.username for item in eligible[:10])
+        total = len(streamers)
+
+    if target is not None:
+        return target
+    if total == 0:
+        await message.answer(
+            "⚠️ Сначала добавьте стримера и подтвердите права на его контент: "
+            "«📡 Мои стримеры» → «➕ Добавить стримера». После этого видео и ссылки можно будет "
+            "просто отправлять боту в чат — авто-монтаж запустится сам.",
+            reply_markup=main_menu_keyboard(),
+        )
+        return None
+    if not eligible:
+        await message.answer(
+            "⚠️ Ни у одного стримера пока не подтверждены права на контент. Откройте "
+            "«📡 Мои стримеры» → карточку стримера и подтвердите права, затем отправьте видео снова.",
+            reply_markup=main_menu_keyboard(),
+        )
+        return None
+    await message.answer(
+        "⚠️ В системе несколько стримеров с подтверждёнными правами "
+        f"({eligible_names}). Чтобы выбрать, для какого из них видео, откройте "
+        "«📡 Мои стримеры» → нужный стример → «📤 Загрузить видео» и отправьте видео туда.",
+        reply_markup=main_menu_keyboard(),
+    )
+    return None
+
+
 async def _handle_direct_media(
     message: Message,
     app: AppContext,
@@ -350,42 +411,9 @@ async def _handle_direct_media(
     title_hint: str | None,
 ) -> None:
     """Запускает авто-монтаж для видео из чата, если стример определяется однозначно."""
-    with app.session() as session:
-        streamers = list(session.scalars(select(Streamer).order_by(Streamer.id)).all())
-        eligible = [item for item in streamers if streamer_service.has_processing_permission(item)]
-        target: tuple[int, str] | None = None
-        if len(eligible) == 1:
-            target = (eligible[0].id, eligible[0].username)
-        elif not eligible and len(streamers) == 1:
-            # Единственный стример без подтверждённых прав: покажем понятную причину отказа
-            target = (streamers[0].id, streamers[0].username)
-        eligible_names = ", ".join(item.username for item in eligible[:10])
-        total = len(streamers)
-
+    target = await _resolve_direct_target(message, app)
     if target is None:
-        if total == 0:
-            await message.answer(
-                "⚠️ Сначала добавьте стримера и подтвердите права на его контент: "
-                "«📡 Мои стримеры» → «➕ Добавить стримера». После этого видео можно будет "
-                "просто отправлять боту в чат — авто-монтаж запустится сам.",
-                reply_markup=main_menu_keyboard(),
-            )
-            return
-        if not eligible:
-            await message.answer(
-                "⚠️ Ни у одного стримера пока не подтверждены права на контент. Откройте "
-                "«📡 Мои стримеры» → карточку стримера и подтвердите права, затем отправьте видео снова.",
-                reply_markup=main_menu_keyboard(),
-            )
-            return
-        await message.answer(
-            "⚠️ В системе несколько стримеров с подтверждёнными правами "
-            f"({eligible_names}). Чтобы выбрать, для какого из них видео, откройте "
-            "«📡 Мои стримеры» → нужный стример → «📤 Загрузить видео» и отправьте видео туда.",
-            reply_markup=main_menu_keyboard(),
-        )
         return
-
     target_id, target_name = target
     logger.info(
         "Direct %s received from Telegram for auto-editing: streamer=%s file_size=%s",
@@ -464,3 +492,57 @@ async def direct_document(message: Message, app: AppContext, state: FSMContext) 
         file_size=document.file_size,
         title_hint=message.caption,
     )
+
+
+def _looks_like_link(message: Message) -> bool:
+    return bool(_URL_RE.search(message.text or ""))
+
+
+def _is_unsupported_page_link(url: str) -> bool:
+    """Ссылки на страницы Twitch/YouTube: официальные API не отдают видеофайл."""
+    host = (urlparse(url).hostname or "").lower()
+    return (
+        host == "twitch.tv"
+        or host.endswith(".twitch.tv")
+        or host == "youtube.com"
+        or host.endswith(".youtube.com")
+        or host == "youtu.be"
+    )
+
+
+@router.message(StateFilter(None), F.text, _looks_like_link)
+async def direct_link(message: Message, app: AppContext, state: FSMContext) -> None:
+    """Прямая ссылка на видеофайл в чате: скачивает и сразу ставит в очередь авто-монтажа."""
+    match = _URL_RE.search(message.text or "")
+    if match is None:
+        return
+    url = match.group(0).rstrip(".,;:!?)]}\"'»")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        await message.answer(
+            "⚠️ Отправьте публичную ссылку, начинающуюся с http:// или https://.",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+    if _is_unsupported_page_link(url):
+        await message.answer(
+            "⚠️ По ссылке на страницу Twitch или YouTube бот не может скачать запись: "
+            "официальные API этих платформ не выдают видеофайлы, а обходные загрузчики "
+            "проект не использует.\n\n"
+            "Что подойдёт:\n"
+            "• прямая ссылка на видеофайл (MP4, MOV, WEBM, MKV и др.) — пришлите её в чат;\n"
+            "• видео или файл с видео прямо в чат (до 20 МБ);\n"
+            "• запись в папке storage/incoming с именем «стример__Название.mp4» (для больших файлов).",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+    target = await _resolve_direct_target(message, app)
+    if target is None:
+        return
+    target_id, target_name = target
+    logger.info(
+        "Direct video link received from Telegram: host=%s streamer=%s",
+        parsed.hostname,
+        target_name,
+    )
+    await _accept_url(message, app, state, streamer_id=target_id, streamer_name=target_name, url=url)

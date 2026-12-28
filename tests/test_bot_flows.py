@@ -41,6 +41,7 @@ from app.models import (
 )
 from app.models.base import utcnow
 from app.publishing.tokens import encrypt_json
+from app.services import source_service
 from app.services.settings_service import get_setting, set_setting
 from tests.conftest import OWNER_ID, make_settings, seed_ready_clip, seed_verified_streamer
 from tests.fake_telegram import FakeTelegramServer
@@ -889,6 +890,88 @@ def test_direct_video_message_starts_auto_editing_via_fake_telegram(tmp_path):
             assert "second_star" in ambiguous["text"]
             with ctx.session() as session:
                 assert len(session.scalars(select(Stream)).all()) == 1
+
+            assert server.unknown_methods == []
+            assert not polling_task.done(), "polling завершился с ошибкой"
+        finally:
+            polling_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await polling_task
+            await bot.session.close()
+            ctx.dispose()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_direct_video_link_from_chat_starts_auto_editing_via_fake_telegram(tmp_path, monkeypatch):
+    """Прямая ссылка на видеофайл в чате скачивается и ставится в очередь авто-монтажа."""
+
+    async def fake_download(ctx, url, destination):
+        assert url == "https://cdn.example.com/stream_from_link.mp4?token=abc"
+        destination.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"x" * 2048)
+        return destination, "stream_from_link.mp4"
+
+    monkeypatch.setattr(source_service, "download_video_from_url", fake_download)
+
+    async def scenario() -> None:
+        base_settings = make_settings(tmp_path)
+        server = FakeTelegramServer(base_settings.bot_token.get_secret_value())
+        base_url = await server.start()
+        settings = make_settings(tmp_path, telegram_api_base_url=base_url)
+        ctx = bootstrap(settings)
+        bot = create_bot(settings)
+        dp = build_dispatcher(ctx)
+        polling_task = asyncio.create_task(
+            dp.start_polling(
+                bot,
+                polling_timeout=1,
+                allowed_updates=dp.resolve_used_update_types(),
+                handle_signals=False,
+                close_bot_session=True,
+            )
+        )
+
+        async def wait_sent(n: int, what: str = "сообщение") -> dict:
+            await _wait_for(lambda: len(server.sent_messages) >= n, description=f"{what} (#{n})")
+            return server.sent_messages[n - 1]
+
+        async def wait_edited(n: int, what: str = "редактирование") -> dict:
+            await _wait_for(lambda: len(server.edited_messages) >= n, description=f"{what} (#{n})")
+            return server.edited_messages[n - 1]
+
+        try:
+            await _wait_for(lambda: "getUpdates" in server.methods(), description="запуск polling")
+            streamer_id = seed_verified_streamer(ctx, "link_star")
+
+            # Прямая ссылка на видеофайл: скачивание → «Видео принято» → очередь анализа
+            server.push_message(OWNER_ID, "https://cdn.example.com/stream_from_link.mp4?token=abc")
+            downloading = await wait_sent(1, "скачивание по ссылке")
+            assert "Скачиваю видео по ссылке" in downloading["text"]
+            accepted = await wait_edited(1, "видео принято после ссылки")
+            assert "Видео принято" in accepted["text"]
+            assert "link_star" in accepted["text"]
+            assert "stream_from_link" in accepted["text"]
+            with ctx.session() as session:
+                stream = session.scalar(select(Stream))
+                assert stream is not None
+                assert stream.streamer_id == streamer_id
+                assert stream.status == "pending_analysis"
+                assert stream.title == "stream_from_link"
+                assert (ctx.settings.storage_dir / (stream.source_path or "")).is_file()
+
+            # Ссылка на страницу Twitch не скачивается, но бот объясняет почему
+            server.push_message(OWNER_ID, "https://www.twitch.tv/videos/123456789")
+            twitch_answer = await wait_sent(2, "ответ на ссылку Twitch")
+            assert "не может скачать запись" in twitch_answer["text"]
+            assert "прямая ссылка на видеофайл" in twitch_answer["text"]
+            with ctx.session() as session:
+                assert len(session.scalars(select(Stream)).all()) == 1
+
+            # Обычный текст без ссылки по-прежнему обрабатывается fallback-ом
+            server.push_message(OWNER_ID, "привет")
+            fallback = await wait_sent(3, "ответ на обычный текст")
+            assert "Не совсем понял" in fallback["text"]
 
             assert server.unknown_methods == []
             assert not polling_task.done(), "polling завершился с ошибкой"

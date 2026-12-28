@@ -196,3 +196,57 @@ def test_url_download_rejects_local_and_unsupported_schemes(ctx, tmp_path):
             assert not (tmp_path / "out.mp4").exists()
 
     asyncio.run(scenario())
+
+
+def test_url_download_accepts_video_content_type_and_rejects_web_pages(ctx, tmp_path, monkeypatch):
+    """Прямая ссылка без расширения по Content-Type video/* принимается; HTML и HLS — нет."""
+    from aiohttp import web
+
+    async def allow(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(source_service, "_validate_public_url", allow)
+
+    async def video(request):
+        return web.Response(body=FAKE_VIDEO_BYTES, content_type="video/mp4")
+
+    async def page(request):
+        return web.Response(text="<html>not a video</html>", content_type="text/html")
+
+    async def hls(request):
+        return web.Response(text="#EXTM3U", content_type="application/vnd.apple.mpegurl")
+
+    async def scenario() -> None:
+        app = web.Application()
+        app.router.add_get("/download", video)
+        app.router.add_get("/page", page)
+        app.router.add_get("/playlist.m3u8", hls)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            port = site._server.sockets[0].getsockname()[1]
+
+            downloaded, filename = await source_service.download_video_from_url(
+                ctx, f"http://127.0.0.1:{port}/download", tmp_path / "one.mp4"
+            )
+            assert downloaded == tmp_path / "one.mp4"
+            assert filename == "download.mp4"
+            assert downloaded.read_bytes() == FAKE_VIDEO_BYTES
+
+            with pytest.raises(SourceError, match="веб-страницу"):
+                await source_service.download_video_from_url(
+                    ctx, f"http://127.0.0.1:{port}/page", tmp_path / "two.mp4"
+                )
+            assert not (tmp_path / "two.mp4").exists()
+
+            with pytest.raises(SourceError, match="потоковый плейлист"):
+                await source_service.download_video_from_url(
+                    ctx, f"http://127.0.0.1:{port}/playlist.m3u8", tmp_path / "three.mp4"
+                )
+            assert not (tmp_path / "three.mp4").exists()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(scenario())
